@@ -293,11 +293,15 @@ jobs:
           # Main UI: four sections, same components and callbacks.
           change(ui, '    var showColorSheet by remember { mutableStateOf(false) }', '''    var showColorSheet by remember { mutableStateOf(false) }
               var section by remember { mutableStateOf(0) }''')
-          change(ui, 'Text("ELK-BLEDOM", fontWeight = FontWeight.Bold)', 'Text("ArtemisStation", fontWeight = FontWeight.Bold, maxLines = 1)')
+          change(ui, 'Text("ELK-BLEDOM", fontWeight = FontWeight.Bold)', '''Column {
+              Text("ArtemisStation", fontWeight = FontWeight.Bold, maxLines = 1)
+              Text("by Santiago Zapata", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, maxLines = 1)
+          }''')
           replace_many(ui, {'R.drawable.ic_launcher_foreground':'R.drawable.artemis_icon'})
-          change(ui, '''            ConnectionCard(ui, vm)
-                      if (ui.connectionState == ConnectionState.CONNECTED) {
-                          BrightnessCard(ui.brightness, vm::setBrightness)''', '''            ConnectionCard(ui, vm)
+          # Locate the main UI region by stable Kotlin statements, not exact whitespace.
+          import re
+          main_body_pattern = r'(?ms)^[ \t]*ConnectionCard\(ui,\s*vm\)[ \t]*\n.*?(?=^[ \t]*Spacer\(Modifier\.height\(32\.dp\)\))'
+          main_body = """            ConnectionCard(ui, vm)
                       Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                           Text("Reconexión automática", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                           Switch(checked = ui.autoReconnect, onCheckedChange = vm::setAutoReconnect)
@@ -308,33 +312,41 @@ jobs:
                                   FilterChip(selected = section == i, onClick = { section = i }, label = { Text(label) })
                               }
                           }
-                          if (section == 0) {
-                              Text("ILUMINACIÓN AMBIENTAL", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
-                              BrightnessCard(ui.brightness, vm::setBrightness)''')
-          # Move the original PatternSelector to its own tab; keep same controls.
-          change(ui, '''                        SectionCard {
-                                      PatternSelector(''', '''                        ArtemisScenes(ui, vm)
+                          when (section) {
+                              0 -> {
+                                  Text("ILUMINACIÓN AMBIENTAL", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                  BrightnessCard(ui.brightness, vm::setBrightness)
+                                  AnimatedVisibility(visible = !ui.isMusicSync && !ui.isScreenSync) {
+                                      Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                                          ColorPreviewCard(hue = ui.hue, saturation = ui.saturation, colorValue = ui.colorValue, onClick = { showColorSheet = true })
+                                          ArtemisScenes(ui, vm)
+                                      }
+                                  }
+                              }
+                              1 -> MusicSyncCard(ui, vm)
+                              2 -> {
+                                  if (!ui.isMusicSync && !ui.isScreenSync) {
+                                      SectionCard {
+                                          PatternSelector(selectedPattern = ui.selectedPattern, patternSpeedMs = ui.patternSpeedMs, onPatternSelected = vm::selectPattern, onSpeedChanged = vm::setPatternSpeedMs, modifier = Modifier.fillMaxWidth())
+                                      }
+                                  } else {
+                                      Text("Desactiva la sincronización antes de elegir un efecto.", style = MaterialTheme.typography.bodyMedium)
+                                  }
+                              }
+                              3 -> {
+                                  ScreenSyncCard(ui, vm)
+                                  AmbilightCard(ui.isAmbilightSmooth, vm::setAmbilightSmooth)
                               }
                           }
-                          }
-                          if (section == 2 && !ui.isMusicSync && !ui.isScreenSync) {
-                                  SectionCard {
-                                      PatternSelector(''')
-          change(ui, '''                        }
-                              }
-                          }
-                          MusicSyncCard(ui, vm)
-                          ScreenSyncCard(ui, vm)
-                          AmbilightCard(ui.isAmbilightSmooth, vm::setAmbilightSmooth)''', '''                        }
-                          }
-                          if (section == 2 && (ui.isMusicSync || ui.isScreenSync)) {
-                              Text("Desactiva la sincronización antes de elegir un efecto.", style = MaterialTheme.typography.bodyMedium)
-                          }
-                          if (section == 1) MusicSyncCard(ui, vm)
-                          if (section == 3) {
-                              ScreenSyncCard(ui, vm)
-                              AmbilightCard(ui.isAmbilightSmooth, vm::setAmbilightSmooth)
-                          }''')
+                      }
+          
+          """
+          ui_text = ui.read_text()
+          main_matches = list(re.finditer(main_body_pattern, ui_text))
+          if len(main_matches) != 1:
+              raise RuntimeError(f'No se pudo localizar un bloque principal unico: {len(main_matches)}')
+          assert all(token in main_matches[0].group(0) for token in ('BrightnessCard(', 'PatternSelector(', 'MusicSyncCard(', 'ScreenSyncCard(', 'AmbilightCard(')), 'Bloque principal incompleto'
+          ui.write_text(re.sub(main_body_pattern, lambda _: main_body, ui_text, count=1))
           # Add scene controls + musical presets and sensitivity inside the existing components.
           change(ui, 'private fun ConnectionCard(ui: UiState, vm: MainViewModel) {', '''private fun ArtemisScenes(ui: UiState, vm: MainViewModel) {
               SectionCard {
