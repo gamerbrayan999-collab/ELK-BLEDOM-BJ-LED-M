@@ -1,0 +1,1734 @@
+name: ArtemisStation AMOLED 4.0 Universe
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar proyecto original v4.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: muntahics/ELK-BLEDOM
+          ref: v4.0.0
+          persist-credentials: false
+      - name: Aplicar adaptacion BJ_LED_M
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          base = Path('app/src/main/java/com/example/elkbledom')
+          def change(path, old, new):
+              text = path.read_text()
+              assert text.count(old) == 1, f'No coincide el codigo original: {path}: {old[:70]}'
+              path.write_text(text.replace(old, new, 1))
+          protocol = base / 'ble/ELKBledomProtocol.kt'
+          # BJ_LED_M: RGB + intensidad. No enviar tramas de potencia de 5 bytes.
+          change(protocol, 'byteArrayOf(0x69, 0x96.toByte(), 0x05, 0x02, r.toByte(), g.toByte(), b.toByte())', 'byteArrayOf(0x69, 0x96.toByte(), 0x05, 0x02, r.coerceIn(0,255).toByte(), g.coerceIn(0,255).toByte(), b.coerceIn(0,255).toByte(), (if (r == 0 && g == 0 && b == 0) 0 else 255).toByte())')
+          change(protocol, 'byteArrayOf(0x69, 0x96.toByte(), 0x02, 0x01, 0x01)', 'setColor(64, 64, 64, variant)')
+          change(protocol, 'byteArrayOf(0x69, 0x96.toByte(), 0x02, 0x01, 0x00)', 'setColor(0, 0, 0, variant)')
+          ble = base / 'ble/BleManager.kt'
+          # Only choose writable characteristics for BJ devices. Never guess an unrelated UUID.
+          change(ble, '        // Try BJ_LED\n', '''        if ("BJ_LED" in (gatt.device.name?.uppercase(Locale.ROOT) ?: "")) {
+                      _protocolVariant.value = ProtocolVariant.BJ_LED
+                      val candidates = gatt.services.flatMap { it.characteristics }
+                      val uuids = listOf(ELKBledomProtocol.BJ_WRITE_CHAR_UUID,
+                          java.util.UUID.fromString("0000ee02-0000-1000-8000-00805f9b34fb"))
+                      return uuids.firstNotNullOfOrNull { uuid ->
+                          candidates.firstOrNull { it.uuid == uuid &&
+                              (it.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or
+                                  BluetoothGattCharacteristic.PROPERTY_WRITE)) != 0 }
+                      }
+                  }
+                  // Try BJ_LED
+          ''')
+          change(ble, '        try {\n            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {', '''        val writeMode = if (char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0)
+                      BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                  else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {''')
+          change(ble, 'char, data, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE', 'char, data, writeMode')
+          change(ble, 'char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE', 'char.writeType = writeMode')
+          vm = base / 'ui/MainViewModel.kt'
+          # Do not send anything just by connecting to BJ_LED; user initiates first test.
+          change(vm, 'if (state == ConnectionState.CONNECTED) {\n                    if (_ui.value.selectedPattern', 'if (state == ConnectionState.CONNECTED && bleManager.protocolVariant.value != ProtocolVariant.BJ_LED) {\n                    if (_ui.value.selectedPattern')
+          # Restore current static colour on power-on; stop streams on power-off.
+          change(vm, '        send(if (on) ELKBledomProtocol.powerOn(variant) else ELKBledomProtocol.powerOff(variant))', '''        if (variant == ProtocolVariant.BJ_LED) {
+                      stopPatternLoop()
+                      stopMusicSync()
+                      stopScreenSync()
+                      _ui.update { it.copy(isMusicSync = false, isScreenSync = false, selectedPattern = LedPattern.SOLID) }
+                      if (on) applyCurrentColor() else send(ELKBledomProtocol.powerOff(variant))
+                  } else {
+                      send(if (on) ELKBledomProtocol.powerOn(variant) else ELKBledomProtocol.powerOff(variant))
+                  }''')
+          change(vm, '    private fun send(cmd: ByteArray) = bleManager.sendCommand(cmd)', '''    private var lastBjWrite = -1000L
+              private fun send(cmd: ByteArray) {
+                  if (bleManager.protocolVariant.value == ProtocolVariant.BJ_LED) {
+                      val black = cmd.size == 8 && cmd.sliceArray(4..7).all { it == 0.toByte() }
+                      if (!_ui.value.isPoweredOn && !black) return
+                      val now = android.os.SystemClock.elapsedRealtime()
+                      if (!black && now - lastBjWrite < 100L) return
+                      lastBjWrite = now
+                  }
+                  bleManager.sendCommand(cmd)
+              }''')
+          gradle = Path('app/build.gradle.kts')
+          change(gradle, 'applicationId = "com.example.elkbledom"', 'applicationId = "com.example.elkbledom.bjledm"')
+          change(gradle, 'versionName = "1.0"', 'versionName = "4.0.0-bjledm-test1"')
+          print('Parche aplicado. La compatibilidad fisica aun no se ha verificado.')
+          PY
+      - name: Personalizar ArtemisStation
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          # Personalizacion ArtemisStation. Se ejecuta DESPUES del parche BJ_LED_M probado.
+          from pathlib import Path
+          import hashlib
+          base = Path('app/src/main/java/com/example/elkbledom')
+          vm = base / 'ui/MainViewModel.kt'
+          ui = base / 'ui/MainScreen.kt'
+          protocol = base / 'ble/ELKBledomProtocol.kt'
+          ble = base / 'ble/BleManager.kt'
+
+          def change(path, old, new):
+              text = path.read_text()
+              if text.count(old) != 1:
+                  raise RuntimeError(f'Ancla no unica ({text.count(old)}): {path}: {old[:90]}')
+              path.write_text(text.replace(old, new, 1))
+
+          def replace_many(path, mapping):
+              text = path.read_text()
+              for old, new in mapping.items():
+                  text = text.replace(old, new)
+              path.write_text(text)
+
+          def digest(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+          # No se modifican estos archivos ni las tramas de envio del parche funcional.
+          checks = {p: digest(p) for p in (protocol, ble)}
+          original_send = vm.read_text().split('    private var lastBjWrite = -1000L', 1)[1].split('    override fun onCleared()', 1)[0]
+
+          # Identidad separada: no sobrescribir la APK funcional ni depender de su firma debug.
+          gradle = Path('app/build.gradle.kts')
+          change(gradle, 'applicationId = "com.example.elkbledom.bjledm"', 'applicationId = "com.example.elkbledom.artemisstation"')
+          change(gradle, 'versionName = "4.0.0-bjledm-test1"', 'versionName = "2.0-artemis-preview"')
+          change(gradle, 'versionCode = 1', 'versionCode = 2')
+          manifest = Path('app/src/main/AndroidManifest.xml')
+          replace_many(manifest, {'android:label="ELK-BLEDOM"':'android:label="ArtemisStation"', '@mipmap/ic_launcher_round':'@drawable/artemis_icon', '@mipmap/ic_launcher':'@drawable/artemis_icon'})
+          icon = '''<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#000000" android:pathData="M0,0H108V108H0Z"/>
+              <path android:strokeColor="#38205C" android:strokeWidth="1.5" android:fillColor="#00000000" android:pathData="M54,11 A43,43 0,1 1,54 97 A43,43 0,1 1,54 11"/>
+              <path android:fillColor="#B794FF" android:pathData="M66,20 A34,34 0,1 0,82 77 A30,30 0,0 1,66 20Z"/>
+              <path android:fillColor="#EBDFFF" android:pathData="M75,27 L78,36 L87,39 L78,42 L75,51 L72,42 L63,39 L72,36Z"/>
+              <path android:strokeColor="#EBDFFF" android:strokeWidth="2.5" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M27,64 L35,64 L40,54 L47,75 L53,59 L59,64 L66,64"/>
+          </vector>'''
+          res = Path('app/src/main/res/drawable'); res.mkdir(parents=True, exist_ok=True)
+          (res / 'artemis_icon.xml').write_text(icon)
+          theme = base / 'ui/theme/Theme.kt'
+          replace_many(theme, {'0xFF9C7BFF':'0xFFB794FF','0xFF1A1A2E':'0xFF170B2C','0xFF3D2B7A':'0xFF35205C','0xFF6DF0D2':'0xFFD8BBFF','0xFF003829':'0xFF24123D','0xFF0D0D14':'0xFF000000','0xFF1A1A28':'0xFF101014','0xFF252535':'0xFF17131F','0xFF50507A':'0xFF6D5B89'})
+          # Estado adicional. No persistir estado de potencia ni iniciar audio/captura al abrir.
+          change(vm, 'data class UiState(', '''data class ArtemisScene(val hue: Float, val saturation: Float, val value: Float, val brightness: Int)
+          enum class ArtemisMusicMode { BANDS, DOMINANT, PULSE }
+          data class UiState(''')
+          change(vm, '    val isAmbilightSmooth: Boolean = false,', '''    val isAmbilightSmooth: Boolean = false,
+              val sensitivity: Float = 1f,
+              val musicMode: ArtemisMusicMode = ArtemisMusicMode.BANDS,
+              val musicSmooth: Boolean = false,
+              val autoReconnect: Boolean = true,
+              val scenes: List<ArtemisScene?> = List(3) { null },''')
+          change(vm, '    init {\n        viewModelScope.launch {', '''    private var retryJob: Job? = null
+              private var retryCount = 0
+              private var retryEnabled = false
+
+              init {
+                  _ui.update { it.copy(
+                      hue = prefs.getFloat("hue", 0f).coerceIn(0f, 360f),
+                      saturation = prefs.getFloat("sat", 1f).coerceIn(0f, 1f),
+                      colorValue = prefs.getFloat("value", 1f).coerceIn(0f, 1f),
+                      brightness = prefs.getInt("brightness", 100).coerceIn(1,100),
+                      sensitivity = prefs.getFloat("sensitivity", 1f).coerceIn(0.25f, 3f),
+                      musicSmooth = prefs.getBoolean("musicSmooth", false),
+                      autoReconnect = prefs.getBoolean("autoReconnect", true),
+                      musicMode = runCatching { ArtemisMusicMode.valueOf(prefs.getString("musicMode", "BANDS") ?: "BANDS") }.getOrDefault(ArtemisMusicMode.BANDS),
+                      bassColor = loadBand("bass", SyncColor.RED), midColor = loadBand("mid", SyncColor.GREEN), highColor = loadBand("high", SyncColor.BLUE),
+                      scenes = List(3) { index -> readScene(index) }
+                  ) }
+                  viewModelScope.launch {''')
+          change(vm, '                _ui.update { it.copy(connectionState = state) }', '''                val previous = _ui.value.connectionState
+                          _ui.update { it.copy(connectionState = state) }
+                          if (state == ConnectionState.CONNECTED) {
+                              retryCount = 0
+                              retryEnabled = true
+                          } else if (state == ConnectionState.DISCONNECTED || state == ConnectionState.ERROR) {
+                              if (previous == ConnectionState.CONNECTED) {
+                                  stopMusicSync(); stopScreenSync(); stopPatternLoop()
+                                  _ui.update { it.copy(isMusicSync = false, isScreenSync = false, selectedPattern = LedPattern.SOLID) }
+                              }
+                              if (retryEnabled && _ui.value.autoReconnect && lastDevice != null && retryCount < 3) {
+                                  retryJob?.cancel()
+                                  val waitMs = 1500L * (++retryCount)
+                                  retryJob = viewModelScope.launch {
+                                      delay(waitMs)
+                                      if (_ui.value.autoReconnect && (_ui.value.connectionState == ConnectionState.DISCONNECTED || _ui.value.connectionState == ConnectionState.ERROR)) {
+                                          lastDevice?.let { beginConnection(it) }
+                                      }
+                                  }
+                              }
+                          }''')
+          change(vm, '    fun startScan() = bleManager.startScan()', '''    fun startScan() {
+                  retryJob?.cancel()
+                  retryEnabled = false
+                  bleManager.startScan()
+              }''')
+          change(vm, '    fun connectTo(device: BluetoothDevice) {\n        lastDevice = device', '''    fun connectTo(device: BluetoothDevice) {
+                  retryJob?.cancel()
+                  retryCount = 0
+                  retryEnabled = true
+                  beginConnection(device)
+              }
+              private fun beginConnection(device: BluetoothDevice) {
+                  lastDevice = device''')
+          change(vm, '    fun reconnectIfNeeded() {\n        val state', '''    fun reconnectIfNeeded() {
+                  if (!_ui.value.autoReconnect || retryJob?.isActive == true) return
+                  val state''')
+          change(vm, '    fun disconnect() {\n        lastDevice = null', '''    fun disconnect() {
+                  retryEnabled = false
+                  retryJob?.cancel()
+                  connectJob?.cancel()
+                  lastDevice = null''')
+          # User-selected scenes send only the existing applyCurrentColor method.
+          change(vm, '    // ── Power', '''    fun setAutoReconnect(enabled: Boolean) {
+                  prefs.edit().putBoolean("autoReconnect", enabled).apply()
+                  _ui.update { it.copy(autoReconnect = enabled) }
+                  if (!enabled) retryJob?.cancel()
+              }
+              private fun loadBand(key: String, default: SyncColor): SyncColor = runCatching {
+                  SyncColor.valueOf(prefs.getString(key, default.name) ?: default.name)
+              }.getOrDefault(default)
+              private fun saveLook() {
+                  val s = _ui.value
+                  prefs.edit().putFloat("hue", s.hue).putFloat("sat", s.saturation)
+                      .putFloat("value", s.colorValue).putInt("brightness", s.brightness).apply()
+              }
+              private fun readScene(index: Int): ArtemisScene? {
+                  val p = "scene_$index"
+                  if (!prefs.contains(p + "h")) return null
+                  return ArtemisScene(prefs.getFloat(p + "h", 0f), prefs.getFloat(p + "s", 1f),
+                      prefs.getFloat(p + "v", 1f), prefs.getInt(p + "b", 100).coerceIn(1,100))
+              }
+              fun saveScene(index: Int) {
+                  if (index !in 0..2) return
+                  val s = _ui.value; val p = "scene_$index"
+                  prefs.edit().putFloat(p + "h", s.hue).putFloat(p + "s", s.saturation)
+                      .putFloat(p + "v", s.colorValue).putInt(p + "b", s.brightness).apply()
+                  _ui.update { it.copy(scenes = List(3) { i -> readScene(i) }) }
+              }
+              fun applyScene(index: Int) {
+                  val scene = _ui.value.scenes.getOrNull(index) ?: return
+                  if (_ui.value.connectionState != ConnectionState.CONNECTED || !_ui.value.isPoweredOn) return
+                  stopMusicSync(); stopScreenSync(); stopPatternLoop()
+                  _ui.update { it.copy(hue = scene.hue, saturation = scene.saturation, colorValue = scene.value,
+                      brightness = scene.brightness, isMusicSync = false, isScreenSync = false, selectedPattern = LedPattern.SOLID) }
+                  saveLook()
+                  setBrightness(scene.brightness)
+                  if (bleManager.protocolVariant.value != ProtocolVariant.BJ_LED) applyCurrentColor()
+              }
+              fun setSensitivity(value: Float) {
+                  val v = value.coerceIn(0.25f, 3f)
+                  prefs.edit().putFloat("sensitivity", v).apply()
+                  _ui.update { it.copy(sensitivity = v) }
+              }
+              fun setMusicMode(mode: ArtemisMusicMode) {
+                  prefs.edit().putString("musicMode", mode.name).apply()
+                  _ui.update { it.copy(musicMode = mode) }
+              }
+              fun setMusicSmooth(enabled: Boolean) {
+                  prefs.edit().putBoolean("musicSmooth", enabled).apply()
+                  _ui.update { it.copy(musicSmooth = enabled) }
+              }
+              fun setMusicPreset(index: Int) {
+                  when(index) {
+                      0 -> { setBassColor(SyncColor.VIOLET); setMidColor(SyncColor.PINK); setHighColor(SyncColor.CYAN); setSensitivity(1.1f); setMusicSmooth(false); setMusicMode(ArtemisMusicMode.BANDS) }
+                      1 -> { setBassColor(SyncColor.RED); setMidColor(SyncColor.ORANGE); setHighColor(SyncColor.WHITE); setSensitivity(1.3f); setMusicSmooth(false); setMusicMode(ArtemisMusicMode.DOMINANT) }
+                      2 -> { setBassColor(SyncColor.BLUE); setMidColor(SyncColor.VIOLET); setHighColor(SyncColor.CYAN); setSensitivity(0.7f); setMusicSmooth(true); setMusicMode(ArtemisMusicMode.BANDS) }
+                  }
+              }
+
+              // ── Power''')
+          # Insert above exact power method, avoiding the comment's decorative dashes.
+          for line in ('_ui.update { it.copy(brightness = value) }', '_ui.update { it.copy(hue = hue, saturation = saturation) }', '_ui.update { it.copy(colorValue = value) }'):
+              change(vm, line, line + '\n        saveLook()')
+          for method, key, field in [('setBassColor','bass','bassColor'),('setMidColor','mid','midColor'),('setHighColor','high','highColor')]:
+              import re
+              text = vm.read_text()
+              pat = rf'    fun {method}\(color: SyncColor\)\s*= _ui\.update \{{ it\.copy\({field}\s*= color\) \}}'
+              replacement = f'''    fun {method}(color: SyncColor) {{
+                  prefs.edit().putString("{key}", color.name).apply()
+                  _ui.update {{ it.copy({field} = color) }}
+              }}'''
+              text, count = re.subn(pat, lambda _: replacement, text)
+              assert count == 1, method
+              vm.write_text(text)
+          # Keep the original analyser and default frequency mix. New modes only select RGB inputs.
+          change(vm, '                    _ui.update { it.copy(freqData = data) }', '''                    val gain = _ui.value.sensitivity
+                              val bass = (data.bass * gain).coerceIn(0f,1f)
+                              val mid = (data.mid * gain).coerceIn(0f,1f)
+                              val high = (data.high * gain).coerceIn(0f,1f)
+                              _ui.update { it.copy(freqData = FrequencyData(bass, mid, high, data.isBeat)) }''')
+          change(vm, '''                        val (br, bg, bb) = bandContrib(data.bass, s.bassColor)
+                                  val (mr, mg, mb) = bandContrib(data.mid,  s.midColor)
+                                  val (hr, hg, hb) = bandContrib(data.high, s.highColor)''', '''                        val active = listOf(bass to s.bassColor, mid to s.midColor, high to s.highColor).filter { it.second != SyncColor.OFF }
+                                  val dominant = active.maxByOrNull { it.first }
+                                  val pulse = if (data.isBeat) 1f else maxOf(bass, mid, high) * 0.55f
+                                  val (br, bg, bb) = when (s.musicMode) {
+                                      ArtemisMusicMode.BANDS -> bandContrib(bass, s.bassColor)
+                                      ArtemisMusicMode.DOMINANT -> dominant?.let { bandContrib(it.first, it.second) } ?: Triple(0,0,0)
+                                      ArtemisMusicMode.PULSE -> hsvToRgb(s.hue, s.saturation, s.colorValue * pulse)
+                                  }
+                                  val (mr, mg, mb) = if (s.musicMode == ArtemisMusicMode.BANDS) bandContrib(mid, s.midColor) else Triple(0,0,0)
+                                  val (hr, hg, hb) = if (s.musicMode == ArtemisMusicMode.BANDS) bandContrib(high, s.highColor) else Triple(0,0,0)''')
+          change(vm, 'val alpha = if (s.isAmbilightSmooth) 0.2f else 1f', 'val alpha = if (s.musicSmooth || s.isAmbilightSmooth) 0.2f else 1f')
+          # Main UI: four sections, same components and callbacks.
+          change(ui, '    var showColorSheet by remember { mutableStateOf(false) }', '''    var showColorSheet by remember { mutableStateOf(false) }
+              var section by remember { mutableStateOf(0) }''')
+          change(ui, 'Text("ELK-BLEDOM", fontWeight = FontWeight.Bold)', '''Column {
+              Text("ArtemisStation", fontWeight = FontWeight.Bold, maxLines = 1)
+              Text("by Santiago Zapata", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary, maxLines = 1)
+          }''')
+          replace_many(ui, {'R.drawable.ic_launcher_foreground':'R.drawable.artemis_icon'})
+          # Locate the main UI region by stable Kotlin statements, not exact whitespace.
+          import re
+          main_body_pattern = r'(?ms)^[ \t]*ConnectionCard\(ui,\s*vm\)[ \t]*\n.*?(?=^[ \t]*Spacer\(Modifier\.height\(32\.dp\)\))'
+          main_body = """            ConnectionCard(ui, vm)
+                      Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                          Text("Reconexión automática", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                          Switch(checked = ui.autoReconnect, onCheckedChange = vm::setAutoReconnect)
+                      }
+                      if (ui.connectionState == ConnectionState.CONNECTED) {
+                          Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                              listOf("Inicio", "Música", "Efectos", "Ambilight").forEachIndexed { i, label ->
+                                  FilterChip(selected = section == i, onClick = { section = i }, label = { Text(label) })
+                              }
+                          }
+                          when (section) {
+                              0 -> {
+                                  Text("ILUMINACIÓN AMBIENTAL", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                  BrightnessCard(ui.brightness, vm::setBrightness)
+                                  AnimatedVisibility(visible = !ui.isMusicSync && !ui.isScreenSync) {
+                                      Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                                          ColorPreviewCard(hue = ui.hue, saturation = ui.saturation, colorValue = ui.colorValue, onClick = { showColorSheet = true })
+                                          ArtemisScenes(ui, vm)
+                                      }
+                                  }
+                              }
+                              1 -> MusicSyncCard(ui, vm)
+                              2 -> {
+                                  if (!ui.isMusicSync && !ui.isScreenSync) {
+                                      SectionCard {
+                                          PatternSelector(selectedPattern = ui.selectedPattern, patternSpeedMs = ui.patternSpeedMs, onPatternSelected = vm::selectPattern, onSpeedChanged = vm::setPatternSpeedMs, modifier = Modifier.fillMaxWidth())
+                                      }
+                                  } else {
+                                      Text("Desactiva la sincronización antes de elegir un efecto.", style = MaterialTheme.typography.bodyMedium)
+                                  }
+                              }
+                              3 -> {
+                                  ScreenSyncCard(ui, vm)
+                                  AmbilightCard(ui.isAmbilightSmooth, vm::setAmbilightSmooth)
+                              }
+                          }
+                      }
+          
+          """
+          ui_text = ui.read_text()
+          main_matches = list(re.finditer(main_body_pattern, ui_text))
+          if len(main_matches) != 1:
+              raise RuntimeError(f'No se pudo localizar un bloque principal unico: {len(main_matches)}')
+          assert all(token in main_matches[0].group(0) for token in ('BrightnessCard(', 'PatternSelector(', 'MusicSyncCard(', 'ScreenSyncCard(', 'AmbilightCard(')), 'Bloque principal incompleto'
+          ui.write_text(re.sub(main_body_pattern, lambda _: main_body, ui_text, count=1))
+          # Add scene controls + musical presets and sensitivity inside the existing components.
+          change(ui, 'private fun ConnectionCard(ui: UiState, vm: MainViewModel) {', '''private fun ArtemisScenes(ui: UiState, vm: MainViewModel) {
+              SectionCard {
+                  Text("Mis escenas", style = MaterialTheme.typography.titleMedium)
+                  Text("Guarda tu color y brillo en tres espacios.", style = MaterialTheme.typography.bodySmall)
+                  ui.scenes.forEachIndexed { i, scene ->
+                      Spacer(Modifier.height(8.dp))
+                      Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          if (scene != null) {
+                              val (r,g,b) = hsvToRgb(scene.hue, scene.saturation, scene.value)
+                              Box(Modifier.size(22.dp).clip(CircleShape).background(Color(r/255f,g/255f,b/255f)))
+                          }
+                          Text("Escena ${i+1}", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                          FilledTonalButton(onClick = { vm.saveScene(i) }) { Text("Guardar") }
+                          Button(onClick = { vm.applyScene(i) }, enabled = scene != null && ui.isPoweredOn) { Text("Usar") }
+                      }
+                  }
+              }
+          }
+          @Composable
+          private fun ConnectionCard(ui: UiState, vm: MainViewModel) {''')
+          # The existing @Composable directly before ConnectionCard now applies to ArtemisScenes.
+          change(ui, '                // ── Per-band colour pickers', '''                Text("Sensibilidad: ${"%.2f".format(ui.sensitivity)}×", style = MaterialTheme.typography.labelLarge)
+                          Slider(value = ui.sensitivity, onValueChange = vm::setSensitivity, valueRange = 0.25f..3f)
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              Text("Transiciones suaves", modifier = Modifier.weight(1f))
+                              Switch(checked = ui.musicSmooth, onCheckedChange = vm::setMusicSmooth)
+                          }
+                          Text("Estilos musicales", style = MaterialTheme.typography.labelLarge)
+                          Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                              listOf("Pop", "Rock", "Chill").forEachIndexed { i, label ->
+                                  FilledTonalButton(onClick = { vm.setMusicPreset(i) }) { Text(label) }
+                              }
+                          }
+                          Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                              listOf(ArtemisMusicMode.BANDS to "Mezcla", ArtemisMusicMode.DOMINANT to "Dominante", ArtemisMusicMode.PULSE to "Pulso").forEach { (mode, label) ->
+                                  FilterChip(selected = ui.musicMode == mode, onClick = { vm.setMusicMode(mode) }, label = { Text(label) })
+                              }
+                          }
+                          Spacer(Modifier.height(12.dp))
+                          // ── Per-band colour pickers''')
+          # Translation of the phone UI; do not change enum identifiers or wire format.
+          translations = {
+          'Toggle power':'Encender o apagar','Pick a colour':'Elige un color','Connection failed. Try again.':'No se pudo conectar. Inténtalo de nuevo.',
+          'Ready to illuminate?':'¿Listo para iluminar?','Scan for devices':'Buscar dispositivos','Scanning…':'Buscando…','Stop':'Detener',
+          'Looking for BLE devices…':'Buscando dispositivos Bluetooth…','Connecting…':'Conectando…','Connected':'Conectado','Disconnect':'Desconectar',
+          'Colour':'Color','Open colour picker':'Abrir selector de color','Brightness: $brightness%':'Brillo: $brightness%',
+          'Music Sync':'Sincronización musical','Microphone':'Micrófono','Phone Audio':'Audio del teléfono',
+          'Phone Audio requires Android 10+':'El audio interno requiere Android 10 o posterior',
+          'Captures what plays through your speakers or headphones.':'Captura el audio de altavoces o audífonos.',
+          'Note: DRM-protected apps (Spotify, Netflix) block capture.':'Algunas aplicaciones pueden bloquear la captura de audio.',
+          'Microphone picks up sound from the room — works with any source.':'El micrófono detecta el sonido ambiental.',
+          'Band Colours  ·  tap a swatch to assign  ·  tap ✕ to mute':'Colores por frecuencia · selecciona un color o desactívalo',
+          'Bass':'Graves','Mids':'Medios','Highs':'Agudos','Beat':'Ritmo','Screen Sync':'Sincronización de pantalla',
+          'Screen Sync requires Android 10+':'La captura de pantalla requiere Android 10 o posterior','Dominant colour':'Color dominante',
+          'Mirrors the dominant colour on your screen to the LEDs in real time — ':'Refleja el color dominante de la pantalla en las luces. ',
+          'saturation-weighted at 20 fps. Bright, colourful content works best.':'Funciona mejor con contenido luminoso y colorido.',
+          'Ambilight smooth':'Ambilight suave','Blends colour changes gradually — easier on the eyes during sync modes.':'Suaviza los cambios de color durante la sincronización.'}
+          replace_many(ui, {'"'+a+'"':'"'+b+'"' for a,b in translations.items()})
+          # Partial string containing the escaped newline in the source.
+          replace_many(ui, {'Captures what plays through your speakers or headphones.':'Captura el audio de altavoces o audífonos.'})
+          replace_many(ui, {'Modifier.width(42.dp)':'Modifier.width(56.dp)'})
+          change(ui, 'value = selected.name,', 'value = selected.artemisLabel(),')
+          change(ui, 'text = { Text(color.name) },', 'text = { Text(color.artemisLabel()) },')
+          with ui.open('a') as f:
+              f.write('''\nprivate fun SyncColor.artemisLabel(): String = when(this) {
+              SyncColor.OFF -> "Desactivado"
+              SyncColor.RED -> "Rojo"
+              SyncColor.ORANGE -> "Naranja"
+              SyncColor.YELLOW -> "Amarillo"
+              SyncColor.GREEN -> "Verde"
+              SyncColor.CYAN -> "Cian"
+              SyncColor.BLUE -> "Azul"
+              SyncColor.VIOLET -> "Violeta"
+              SyncColor.MAGENTA -> "Magenta"
+              SyncColor.PINK -> "Rosa"
+              SyncColor.WHITE -> "Blanco"
+          }\n''')
+          pattern = base / 'ui/components/PatternSelector.kt'
+          replace_many(pattern, {'"Pattern"':'"Efecto"','"Delay (ms)"':'"Intervalo (ms)"','selectedPattern.displayName':'selectedPattern.artemisLabel()','pattern.displayName':'pattern.artemisLabel()'})
+          with pattern.open('a') as f:
+              f.write('''\nprivate fun LedPattern.artemisLabel(): String = when(this) {
+              LedPattern.SOLID -> "Fijo"
+              LedPattern.JUMP_RGB -> "Salto RGB"
+              LedPattern.JUMP_ALL -> "Salto multicolor"
+              LedPattern.FADE_RGB -> "Transición RGB"
+              LedPattern.FADE_ALL -> "Transición multicolor"
+              LedPattern.CROSSFADE_R -> "Pulso rojo"
+              LedPattern.CROSSFADE_GB -> "Verde y azul"
+              LedPattern.CROSSFADE_BO -> "Azul y naranja"
+              LedPattern.CROSSFADE_B -> "Pulso azul"
+              LedPattern.CROSSFADE_W -> "Pulso blanco"
+              LedPattern.FLASH_RGB -> "Destellos RGB"
+              LedPattern.FLASH_ALL -> "Destellos multicolor"
+              LedPattern.STROBE_W -> "Estroboscopio blanco"
+          }\n''')
+          replace_many(base / 'ui/components/ColorPicker.kt', {'"Brightness:':'"Brillo:','"Preset colours"':'"Colores rápidos"','"Presets"':'"Colores rápidos"'})
+          replace_many(base / 'MainActivity.kt', {'ELK-BLEDOM needs Bluetooth and Microphone permissions to scan for ':'ArtemisStation necesita permisos de Bluetooth y micrófono para buscar ', 'your LED strip and enable music sync.':'tus luces y activar la sincronización musical.', '"Grant Permissions"':'"Conceder permisos"', 'Bluetooth is disabled. Please enable it to connect to your LED strip.':'Activa Bluetooth para conectar tus luces.', '"Enable Bluetooth"':'"Activar Bluetooth"'})
+          replace_many(base / 'MediaProjectionService.kt', {'"ELK-BLEDOM"':'"ArtemisStation"','Capturing phone audio for music sync':'Capturando audio o pantalla para sincronizar las luces','Music Sync Capture':'Captura de sincronización','Active while music sync is capturing phone audio':'Activo durante la captura de audio o pantalla'})
+          # Assertions: same BLE manager, protocol file and protected send() method as working patch.
+          assert all(digest(p) == sha for p, sha in checks.items())
+          assert vm.read_text().split('    private var lastBjWrite = -1000L',1)[1].split('    override fun onCleared()',1)[0] == original_send
+          print('ArtemisStation: personalizacion aplicada; archivos BLE y send() intactos.')
+          PY
+      - name: Corregir Ambilight y captura Android 14+
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          base = Path('app/src/main/java/com/example/elkbledom')
+          vm = base / 'ui/MainViewModel.kt'
+          act = base / 'MainActivity.kt'
+          sc = base / 'screen/ScreenAnalyzer.kt'
+          protected = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (base/'ble/BleManager.kt', base/'ble/ELKBledomProtocol.kt')}
+          send_before = vm.read_text().split('    private var lastBjWrite = -1000L',1)[1].split('    override fun onCleared()',1)[0]
+          def change(p,a,b):
+              import re
+              s = p.read_text()
+              n = s.count(a)
+              if n == 1:
+                  p.write_text(s.replace(a,b,1))
+                  return
+              if n == 0 and '\n' in a:
+                  # Kotlin may have blank lines or trailing whitespace between statements.
+                  # Preserve the exact sequence of nonempty lines and require one match.
+                  lines = [line.rstrip() for line in a.splitlines() if line.strip()]
+                  pattern = r'[ \t]*\n(?:[ \t]*\n)*'.join(re.escape(line) for line in lines)
+                  matches = list(re.finditer(pattern, s))
+                  if len(matches) == 1:
+                      m = matches[0]
+                      p.write_text(s[:m.start()] + b + s[m.end():])
+                      print(f'Anchor flexible aplicado: {p.name}: {lines[-1].strip()}')
+                      return
+                  n = len(matches)
+              raise AssertionError(f'Anchor {p}: {a[:100]} ({n})')
+          # A projection is single-use for screen capture on Android 14+.
+          change(vm,'    private var mediaProjection: MediaProjection? = null','''    private var mediaProjection: MediaProjection? = null
+              private var projectionCallback: MediaProjection.Callback? = null
+              private var projectionPending = false
+          
+              private fun clearProjection() {
+                  val old = mediaProjection
+                  val cb = projectionCallback
+                  mediaProjection = null
+                  projectionCallback = null
+                  if (old != null) {
+                      if (cb != null) runCatching { old.unregisterCallback(cb) }
+                      runCatching { old.stop() }
+                  }
+              }
+              private fun requestFreshProjection() {
+                  if (!projectionPending) {
+                      projectionPending = true
+                      _projectionRequest.tryEmit(Unit)
+                  }
+              }
+              private fun captureFailed(error: Exception? = null) {
+                  error?.let { android.util.Log.e("ArtemisCapture", "Capture failed", it) }
+                  projectionPending = false
+                  stopScreenSync()
+                  if (_ui.value.audioMode == AudioMode.PLAYBACK) stopMusicSync()
+                  _ui.update { it.copy(isScreenSync = false,
+                      isMusicSync = it.isMusicSync && it.audioMode != AudioMode.PLAYBACK) }
+                  clearProjection()
+                  getApplication<Application>().stopService(android.content.Intent(getApplication<Application>(), com.example.elkbledom.MediaProjectionService::class.java))
+                  if (error != null) android.widget.Toast.makeText(getApplication<Application>(),
+                      "No se pudo iniciar la captura. Intenta compartir toda la pantalla.", android.widget.Toast.LENGTH_LONG).show()
+              }''')
+          change(vm,'''    fun setScreenSync(enabled: Boolean) {
+                  if (enabled && _ui.value.isMusicSync) {''','''    fun setScreenSync(enabled: Boolean) {
+                  if (enabled == _ui.value.isScreenSync) return
+                  if (enabled && _ui.value.isMusicSync) {''')
+          change(vm,'''        _ui.update { it.copy(isScreenSync = enabled) }
+                  if (enabled) {
+                      stopPatternLoop()
+                      startScreenSync()''','''        _ui.update { it.copy(isScreenSync = enabled) }
+                  if (enabled) {
+                      stopPatternLoop()
+                      clearProjection()
+                      startScreenSync()''')
+          change(vm,'''        if (mp == null) {
+                      _projectionRequest.tryEmit(Unit)
+                      return
+                  }''','''        if (mp == null) {
+                      requestFreshProjection()
+                      return
+                  }''')
+          change(vm,'''            ScreenAnalyzer.stream(mp, getApplication()).collect { color ->''','''            try {
+                      ScreenAnalyzer.stream(mp, getApplication()).collect { color ->''')
+          change(vm,'''                }
+                      }
+                  }
+              }
+              private fun stopScreenSync()''','''                }
+                      }
+                      } catch (e: kotlinx.coroutines.CancellationException) {
+                          throw e
+                      } catch (e: Exception) {
+                          captureFailed(e)
+                      }
+                  }
+              }
+              private fun stopScreenSync()''')
+          change(vm,'''            stopScreenSync()
+                      _ui.update { it.copy(isScreenSync = false) }
+                  }
+                  _ui.update { it.copy(isMusicSync = enabled) }''','''            stopScreenSync()
+                      clearProjection()
+                      _ui.update { it.copy(isScreenSync = false) }
+                  }
+                  _ui.update { it.copy(isMusicSync = enabled) }''')
+          change(vm,'''        _ui.update { it.copy(audioMode = mode) }
+                  if (mode == AudioMode.PLAYBACK && mediaProjection == null) {
+                      _projectionRequest.tryEmit(Unit)
+                  } else if (_ui.value.isMusicSync) {
+                      restartMusicSync()
+                  }''','''        if (_ui.value.audioMode == mode) return
+                  val active = _ui.value.isMusicSync
+                  if (active) stopMusicSync()
+                  _ui.update { it.copy(audioMode = mode) }
+                  if (active) {
+                      clearProjection()
+                      startMusicSync()
+                  }''')
+          change(vm,'''        mediaProjection?.stop()
+                  mediaProjection = mp
+                  when {
+                      mp == null && cancelled -> _ui.update { it.copy(audioMode = AudioMode.MIC, isScreenSync = false) }
+                      mp != null && _ui.value.isMusicSync -> restartMusicSync()
+                      mp != null && _ui.value.isScreenSync -> startScreenSync()
+                  }''','''        projectionPending = false
+                  clearProjection()
+                  val requested = _ui.value.isScreenSync || (_ui.value.isMusicSync && _ui.value.audioMode == AudioMode.PLAYBACK)
+                  if (mp == null || !requested) {
+                      mp?.let { runCatching { it.stop() } }
+                      if (requested) captureFailed()
+                      else getApplication<Application>().stopService(android.content.Intent(getApplication<Application>(), com.example.elkbledom.MediaProjectionService::class.java))
+                      return
+                  }
+                  mediaProjection = mp
+                  val cb = object : MediaProjection.Callback() {
+                      override fun onStop() {
+                          if (mediaProjection === mp) captureFailed()
+                      }
+                  }
+                  projectionCallback = cb
+                  try {
+                      mp.registerCallback(cb, android.os.Handler(android.os.Looper.getMainLooper()))
+                      if (_ui.value.isScreenSync) startScreenSync()
+                      else if (_ui.value.isMusicSync) restartMusicSync()
+                  } catch (e: Exception) {
+                      captureFailed(e)
+                  }''')
+          change(vm,'''        mediaProjection?.stop()
+                  mediaProjection = null
+              }
+              private fun startMusicSync() {
+                  musicSyncJob?.cancel()''','''        clearProjection()
+              }
+              private fun startMusicSync() {
+                  musicSyncJob?.cancel()
+                  if (_ui.value.audioMode == AudioMode.PLAYBACK && mediaProjection == null) {
+                      requestFreshProjection()
+                      return
+                  }''')
+          # Do not allow a bad projection to terminate the activity/process.
+          change(act,'''                val mp = if (result.resultCode == RESULT_OK && result.data != null) {
+                              mediaProjectionManager?.getMediaProjection(result.resultCode, result.data!!)
+                          } else null''','''                val mp = try {
+                              if (result.resultCode == RESULT_OK && result.data != null) {
+                                  mediaProjectionManager?.getMediaProjection(result.resultCode, result.data!!)
+                              } else null
+                          } catch (e: Exception) {
+                              android.util.Log.e("ArtemisCapture", "Projection permission failed", e)
+                              null
+                          }''')
+          # Force whole display on supported Android, avoids app-only black frames on leaving selected app.
+          change(act,'''            mediaProjectionManager?.createScreenCaptureIntent()?.let {''','''            val request = if (Build.VERSION.SDK_INT >= 34) {
+                          mediaProjectionManager?.createScreenCaptureIntent(android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay())
+                      } else mediaProjectionManager?.createScreenCaptureIntent()
+                      request?.let {''')
+          # Keep observing capture state while another activity is displayed.
+          change(act,'''            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                          var wasCapturing = false''','''            run {
+                          var wasCapturing = false''')
+          # Protect the acquisition/cleanup on both successful and failed starts.
+          change(sc, 'private const val FRAME_INTERVAL_MS = 50L   // 20 FPS cap', 'private const val FRAME_INTERVAL_MS = 125L // 8 FPS, below BJ_LED_M write limit')
+          change(sc,'''        val display = mediaProjection.createVirtualDisplay(''','''        val display = try { mediaProjection.createVirtualDisplay(''')
+          change(sc,'''        )
+          
+                  awaitClose {
+                      display.release()
+                      reader.close()
+                      handlerThread.quit()
+                  }''','''        ) } catch (e: Exception) {
+                      reader.setOnImageAvailableListener(null, null)
+                      reader.close()
+                      handlerThread.quitSafely()
+                      throw e
+                  }
+          
+                  awaitClose {
+                      reader.setOnImageAvailableListener(null, null)
+                      display.release()
+                      // Serialize closing with any image callback already running.
+                      handler.post { reader.close(); handlerThread.quitSafely() }
+                  }''')
+          # Keep existing app installed; GitHub debug builds may use a different signing key.
+          gradle=Path('app/build.gradle.kts')
+          change(gradle, 'applicationId = "com.example.elkbledom.artemisstation"', 'applicationId = "com.example.elkbledom.artemisstation.ambilight"')
+          change(gradle, 'versionName = "2.0-artemis-preview"', 'versionName = "2.1.1-ambilight-preview"')
+          change(gradle, 'versionCode = 2', 'versionCode = 3')
+          assert all(hashlib.sha256(p.read_bytes()).hexdigest()==h for p,h in protected.items())
+          assert vm.read_text().split('    private var lastBjWrite = -1000L',1)[1].split('    override fun onCleared()',1)[0] == send_before
+          print('ArtemisStation 2.1: capture patch applied; BLE protocol unchanged.')
+          PY
+      - name: Agregar ArtemisStation 3.0
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib, re, xml.etree.ElementTree as ET
+          base = Path('app/src/main/java/com/example/elkbledom')
+          vm = base/'ui/MainViewModel.kt'; ui = base/'ui/MainScreen.kt'; act = base/'MainActivity.kt'
+          protected = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (base/'ble/BleManager.kt',base/'ble/ELKBledomProtocol.kt')}
+          def send_body(): return vm.read_text().split('    private var lastBjWrite = -1000L',1)[1].split('    override fun onCleared()',1)[0]
+          original_send = send_body()
+          def change(p, old, new):
+              s=p.read_text(); n=s.count(old)
+              if n!=1: raise RuntimeError(f'Artemis 3 anchor {p.name}: {old[:120]!r}, count={n}')
+              p.write_text(s.replace(old,new,1))
+          # All changes below are additive to the known working 2.1.1 pipeline.
+          change(vm,'    val isAmbilightSmooth: Boolean = false,','''    val isAmbilightSmooth: Boolean = false,
+              val artemisExtra: String = "",
+              val artemisLive: Boolean = false,
+              val artemisAdaptive: Boolean = false,
+              val artemisNoise: Float = 0.04f,
+              val artemisScreenProfile: Int = 0,
+              val artemisNotifications: Boolean = false,
+              val artemisSleepRemaining: Long = 0L,''')
+          change(vm,'    private var retryJob: Job? = null','''    private var artemisJob: Job? = null
+              private var artemisLastNotice = -10000L
+              private var artemisLastCamera = -10000L
+              private var retryJob: Job? = null''')
+          change(vm,'                      autoReconnect = prefs.getBoolean("autoReconnect", true),'.lstrip(),'''                      autoReconnect = prefs.getBoolean("autoReconnect", true),
+                                artemisAdaptive = prefs.getBoolean("artemisAdaptive", false),
+                                artemisNoise = prefs.getFloat("artemisNoise", 0.04f).coerceIn(0.01f,0.20f),
+                                artemisScreenProfile = prefs.getInt("artemisScreenProfile",0).coerceIn(0,2),'''.lstrip())
+          # Start with notification access disabled each process. Never automatically activate a sensor.
+          extra = r'''
+              init {
+                  viewModelScope.launch {
+                      com.example.elkbledom.ArtemisEvents.notices.collect { app -> artemisNotice(app) }
+                  }
+              }
+              private fun artemisReady() = _ui.value.connectionState == ConnectionState.CONNECTED && _ui.value.isPoweredOn
+              private fun artemisStopExtras() {
+                  artemisJob?.cancel(); artemisJob = null
+                  _ui.update { it.copy(artemisExtra = "", artemisSleepRemaining = 0L) }
+              }
+              fun artemisStop() {
+                  artemisStopExtras()
+                  viewModelScope.launch { delay(150L); if (artemisReady() && _ui.value.artemisExtra.isEmpty()) applyCurrentColor() }
+              }
+              private fun artemisPrepare(mode: String): Boolean {
+                  if (!artemisReady()) return false
+                  artemisStopExtras()
+                  stopMusicSync(); stopScreenSync(); stopPatternLoop(); clearProjection()
+                  _ui.update { it.copy(isMusicSync = false, isScreenSync = false, selectedPattern = LedPattern.SOLID, artemisExtra = mode) }
+                  return true
+              }
+              private fun artemisRgb(rgb: Int, multiplier: Float = 1f) {
+                  if (!artemisReady()) return
+                  val v = bleManager.protocolVariant.value
+                  val factor = multiplier.coerceIn(0f,1f) * if (v == ProtocolVariant.BJ_LED) _ui.value.brightness / 100f else 1f
+                  send(ELKBledomProtocol.setColor(((rgb shr 16 and 255)*factor).toInt(), ((rgb shr 8 and 255)*factor).toInt(), ((rgb and 255)*factor).toInt(),v))
+              }
+              fun artemisAnimation(name: String, colors: List<Int>, seconds: Float, transition: String) {
+                  if (colors.size !in 2..8 || !artemisPrepare(name)) return
+                  val duration = (seconds.coerceIn(0.8f, 20f)*1000).toLong()
+                  artemisJob = viewModelScope.launch {
+                      val start = android.os.SystemClock.elapsedRealtime()
+                      while (artemisReady() && _ui.value.artemisExtra == name) {
+                          val pos = (android.os.SystemClock.elapsedRealtime()-start).toDouble()/duration
+                          val i = (pos.toLong()%colors.size).toInt(); val t = (pos%1.0).toFloat()
+                          val a = colors[i]; val b = colors[(i+1)%colors.size]
+                          val rgb = when(transition) {
+                              "Directa" -> a
+                              "Pulso" -> a
+                              else -> artemisMix(a,b,t*t*(3f-2f*t))
+                          }
+                          val gain = if (transition == "Pulso") (0.20+0.80*kotlin.math.sin(Math.PI*t)).toFloat() else 1f
+                          artemisRgb(rgb,gain); delay(150L)
+                      }
+                  }
+              }
+              fun artemisSaveStudio(name: String, colors: List<Int>, seconds: Float, transition: String) {
+                  prefs.edit().putString("studioName",name.take(40)).putString("studioColors",colors.joinToString(","))
+                      .putFloat("studioSeconds",seconds).putString("studioTransition",transition).apply()
+              }
+              fun artemisStudioName() = prefs.getString("studioName","Mi animación") ?: "Mi animación"
+              fun artemisStudioColors(): List<Int> = prefs.getString("studioColors",null)?.split(",")?.mapNotNull { it.toIntOrNull() }
+                  ?.takeIf { it.size == 3 } ?: listOf(0x9333EA,0x2563EB,0xEC4899)
+              fun artemisStudioSeconds() = prefs.getFloat("studioSeconds",3f).coerceIn(0.8f,20f)
+              fun artemisStudioTransition() = prefs.getString("studioTransition","Suave") ?: "Suave"
+              fun artemisSleep(minutes: Int) {
+                  if (!artemisPrepare("Artemis Sleep")) return
+                  val duration = minutes.coerceIn(1,120)*60000L
+                  val s = _ui.value; val (r,g,b) = hsvToRgb(s.hue,s.saturation,s.colorValue)
+                  val rgb = (r shl 16) or (g shl 8) or b
+                  artemisJob = viewModelScope.launch {
+                      val end = android.os.SystemClock.elapsedRealtime()+duration
+                      while (artemisReady() && _ui.value.artemisExtra == "Artemis Sleep") {
+                          val remain = (end-android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+                          _ui.update { it.copy(artemisSleepRemaining = (remain+999)/1000) }
+                          if (remain == 0L) {
+                              artemisJob = null
+                              _ui.update { it.copy(artemisExtra = "") }
+                              togglePower(); break
+                          }
+                          artemisRgb(rgb,remain.toFloat()/duration); delay(300L)
+                      }
+                  }
+              }
+              fun artemisBeginCamera() = artemisPrepare("CamLight")
+              fun artemisEndCamera() { if (_ui.value.artemisExtra == "CamLight") artemisStop() }
+              fun artemisCameraColor(rgb: Int) {
+                  val now = android.os.SystemClock.elapsedRealtime()
+                  if (_ui.value.artemisExtra == "CamLight" && now-artemisLastCamera >= 250L) {
+                      artemisLastCamera=now; artemisRgb(rgb)
+                  }
+              }
+              fun artemisSetAdaptive(on: Boolean) {
+                  prefs.edit().putBoolean("artemisAdaptive",on).apply(); _ui.update { it.copy(artemisAdaptive=on) }
+              }
+              fun artemisSetNoise(value: Float) {
+                  val v=value.coerceIn(0.01f,0.20f); prefs.edit().putFloat("artemisNoise",v).apply(); _ui.update { it.copy(artemisNoise=v) }
+              }
+              fun artemisSetLive(on: Boolean) {
+                  if (!on) { if (_ui.value.artemisLive) { setMusicSync(false); selectPattern(LedPattern.SOLID) }; return }
+                  if (!artemisReady()) return
+                  artemisStopExtras(); if (_ui.value.isMusicSync) setMusicSync(false)
+                  selectPattern(LedPattern.SOLID); setAudioMode(AudioMode.MIC); setMusicSync(true)
+                  _ui.update { it.copy(artemisLive=true) }
+              }
+              fun artemisScreenProfile(value: Int) {
+                  val v=value.coerceIn(0,2); prefs.edit().putInt("artemisScreenProfile",v).apply()
+                  _ui.update { it.copy(artemisScreenProfile=v) }
+              }
+              fun artemisEnableNotices(on: Boolean) { _ui.update { it.copy(artemisNotifications=on) } }
+              private fun artemisNotice(app: String) {
+                  val s=_ui.value; val now=android.os.SystemClock.elapsedRealtime()
+                  if (!s.artemisNotifications || !artemisReady() || s.artemisExtra.isNotEmpty() || s.isMusicSync || s.isScreenSync || s.selectedPattern != LedPattern.SOLID || now-artemisLastNotice < 4000L) return
+                  val rgb=when(app) { "com.whatsapp","com.whatsapp.w4b" -> 0x24D366; "com.instagram.android" -> 0xD946EF; "com.google.android.dialer","com.samsung.android.incallui" -> 0x2196FF; else -> return }
+                  artemisLastNotice=now; _ui.update { it.copy(artemisExtra="Notificación") }
+                  artemisJob=viewModelScope.launch {
+                      for (i in 0..12) { if (!artemisReady()) break; artemisRgb(rgb,(0.18+0.82*kotlin.math.sin(Math.PI*i/12)).toFloat()); delay(150L) }
+                      artemisJob=null; _ui.update { it.copy(artemisExtra="") }; if (artemisReady()) applyCurrentColor()
+                  }
+              }
+              fun artemisPower(on: Boolean) {
+                  if (_ui.value.connectionState == ConnectionState.CONNECTED && _ui.value.isPoweredOn != on) togglePower()
+              }
+              fun artemisVoice(command: String): String {
+                  val text=java.text.Normalizer.normalize(command.lowercase(java.util.Locale.ROOT),java.text.Normalizer.Form.NFD).replace(Regex("\\p{M}+"),"")
+                  if (_ui.value.connectionState != ConnectionState.CONNECTED) return "Conecta primero las luces"
+                  if (text.contains("apaga")) { artemisPower(false); return "Orden de apagado enviada" }
+                  if (text.contains("enciende") || text.contains("encender") || text.contains("prende")) { artemisPower(true); return "Orden de encendido enviada" }
+                  val level=Regex("(?:brillo|intensidad).*?(\\d{1,3})").find(text)?.groupValues?.get(1)?.toIntOrNull()
+                  if (level!=null) { setBrightness(level.coerceIn(1,100)); return "Brillo ajustado" }
+                  val rgb=mapOf("morad" to 0x9333EA,"violeta" to 0x9333EA,"roj" to 0xFF0000,"azul" to 0x0000FF,"verde" to 0x00FF00,"blanc" to 0xFFFFFF,"amarill" to 0xFFFF00,"rosa" to 0xFF66CC,"naranja" to 0xFF8800,"cian" to 0x00FFFF).entries.firstOrNull { text.contains(it.key) }?.value
+                  if (rgb!=null && artemisPrepare("Voz")) {
+                      artemisStopExtras(); val hsv=FloatArray(3); android.graphics.Color.colorToHSV(rgb or 0xFF000000.toInt(),hsv)
+                      _ui.update { it.copy(hue=hsv[0], saturation=hsv[1], colorValue=hsv[2]) }; saveLook(); applyCurrentColor(); return "Color enviado"
+                  }
+                  return "Prueba: apagar, encender, morado o brillo 30"
+              }
+          '''
+          # Kotlin helpers use original send() and protocol. No new byte strings.
+          change(vm,'    // ── Power', extra+'\n    // ── Power')
+          for signature in ['fun togglePower() {','fun disconnect() {','fun setHueSaturation(hue: Float, saturation: Float) {','fun setColorValue(value: Float) {','fun selectPattern(pattern: LedPattern) {','fun applyScene(index: Int) {']:
+              change(vm,'    '+signature,'    '+signature+'\n        artemisStopExtras()')
+          for signature in ['fun setMusicSync(enabled: Boolean) {','fun setScreenSync(enabled: Boolean) {']:
+              change(vm,'    '+signature,'    '+signature+'\n        if (enabled) artemisStopExtras()')
+          change(vm,'if (previous == ConnectionState.CONNECTED) {','if (previous == ConnectionState.CONNECTED) {\n                            artemisStopExtras()')
+          change(vm,'    private fun stopMusicSync() {','    private fun stopMusicSync() {\n        _ui.update { it.copy(artemisLive=false) }')
+          # Do not write a static color over an active custom mode when moving brightness.
+          change(vm,'_ui.update { it.copy(brightness = value) }\n        saveLook()','_ui.update { it.copy(brightness = value) }\n        saveLook()\n        if (_ui.value.artemisExtra.isNotEmpty()) return')
+          change(vm,'val alpha = if (s.isAmbilightSmooth) 0.07f else 0.25f','val alpha = when(s.artemisScreenProfile) { 1 -> 0.09f; 2 -> 0.70f; else -> if (s.isAmbilightSmooth) 0.07f else 0.25f }')
+          change(vm,'var sr = 0f; var sg = 0f; var sb = 0f','var sr = 0f; var sg = 0f; var sb = 0f\n            var envelope = 0.25f\n            var lastSound = android.os.SystemClock.elapsedRealtime()\n            var lastAdvancedFrame = -1000L')
+          change(vm,'val gain = _ui.value.sensitivity','''val opts = _ui.value
+                              val peak = maxOf(data.bass, data.mid, data.high)
+                              envelope = if (peak > envelope) envelope * 0.65f + peak * 0.35f else envelope * 0.985f + peak * 0.015f
+                              val automatic = if (opts.artemisAdaptive) (0.65f / envelope.coerceAtLeast(0.10f)).coerceIn(0.6f,3f) else 1f
+                              val gain = opts.sensitivity * automatic
+                              val gate = if (opts.artemisAdaptive || opts.artemisLive) opts.artemisNoise else 0f
+                              if (peak > gate) lastSound = android.os.SystemClock.elapsedRealtime()
+                              val quiet = peak < gate
+                              val liveIdle = opts.artemisLive && android.os.SystemClock.elapsedRealtime()-lastSound > 1400L''')
+          for band in ['bass','mid','high']:
+              change(vm,f'val {band} = (data.{band} * gain).coerceIn(0f,1f)',f'val {band} = if (quiet) 0f else (data.{band} * gain).coerceIn(0f,1f)')
+          for c,component in [('r','first'),('g','second'),('b','third')]:
+              change(vm,f'val t{c} = (b{c} + m{c} + h{c}).coerceIn(0, 255).toFloat()',f'val t{c} = if (liveIdle) hsvToRgb(s.hue,s.saturation,s.colorValue*0.45f).{component}.toFloat() else (b{c} + m{c} + h{c}).coerceIn(0, 255).toFloat()')
+          change(vm,'val alpha = if (s.musicSmooth || s.isAmbilightSmooth) 0.2f else 1f','val alpha = if (liveIdle) 0.12f else if (s.artemisLive) 0.35f else if (s.musicSmooth || s.isAmbilightSmooth) 0.2f else 1f')
+          change(vm,'val variant = bleManager.protocolVariant.value\n                        if (variant == ProtocolVariant.BJ_LED) {\n                            val factor = s.brightness / 100f\n                            send(ELKBledomProtocol.setColor((sr * factor).toInt(), (sg * factor).toInt(), (sb * factor).toInt(), variant))', '''if (s.artemisAdaptive || s.artemisLive) {
+                                      val frameNow = android.os.SystemClock.elapsedRealtime()
+                                      if (frameNow-lastAdvancedFrame < 125L || (s.artemisLive && quiet && !liveIdle)) return@collect
+                                      lastAdvancedFrame=frameNow
+                                  }
+                                  val variant = bleManager.protocolVariant.value
+                                  if (variant == ProtocolVariant.BJ_LED) {
+                                      val factor = s.brightness / 100f
+                                      send(ELKBledomProtocol.setColor((sr * factor).toInt(), (sg * factor).toInt(), (sb * factor).toInt(), variant))''')
+          # Keep extra helper outside protected send() region.
+          with vm.open('a') as f: f.write('''\nprivate fun artemisMix(a: Int,b: Int,t: Float): Int {\n    fun ch(shift:Int):Int { val x=a shr shift and 255; val y=b shr shift and 255; return (x+(y-x)*t).toInt().coerceIn(0,255) }\n    return (ch(16) shl 16) or (ch(8) shl 8) or ch(0)\n}\n''')
+          # Add a dedicated section, retaining previous four screens.
+          change(ui,'listOf("Inicio", "Música", "Efectos", "Ambilight")','listOf("Inicio", "Música", "Efectos", "Ambilight", "Studio +")')
+          change(ui,'1 -> MusicSyncCard(ui, vm)','''1 -> { MusicSyncCard(ui, vm); ArtemisMusicExtras(ui, vm) }''')
+          change(ui,'AmbilightCard(ui.isAmbilightSmooth, vm::setAmbilightSmooth)','''AmbilightCard(ui.isAmbilightSmooth, vm::setAmbilightSmooth)
+                                            ArtemisScreenExtras(ui, vm)''')
+          # Insert new branch after the Ambilight branch, using explicit last statement as anchor.
+          text=ui.read_text()
+          text,n=re.subn(r'(ArtemisScreenExtras\(ui, vm\)\n)([ \t]*})',lambda m: m.group(1)+m.group(2)+'\n                    4 -> ArtemisStudio(ui, vm)',text,count=1)
+          assert n==1, 'Studio branch not found'
+          ui.write_text(text)
+          # Add visible active state so stopping is possible from any tab.
+          change(ui,'ConnectionCard(ui, vm)','''ConnectionCard(ui, vm)
+                      if (ui.artemisExtra.isNotEmpty()) {
+                          Row(verticalAlignment = Alignment.CenterVertically) {
+                              Text(ui.artemisExtra + if (ui.artemisSleepRemaining > 0) " · ${ui.artemisSleepRemaining / 60}:${(ui.artemisSleepRemaining % 60).toString().padStart(2,'0')}" else "", modifier=Modifier.weight(1f))
+                              FilledTonalButton(onClick=vm::artemisStop) { Text("Detener") }
+                          }
+                      }''')
+          # Install the shortcut collector in Activity; explicit action arrives only from internal trampoline.
+          change(act,'        super.onCreate(savedInstanceState)','''        super.onCreate(savedInstanceState)
+                  lifecycleScope.launch {
+                      ArtemisEvents.shortcuts.collect { requested ->
+                          if (requested == null) return@collect
+                          ArtemisEvents.shortcuts.value = null
+                          val ready = kotlinx.coroutines.withTimeoutOrNull(12000L) {
+                              viewModel.ui.first { it.connectionState == com.example.elkbledom.ble.ConnectionState.CONNECTED }
+                          }
+                          if (ready != null) { if (requested == 2) viewModel.togglePower() else viewModel.artemisPower(requested == 1) }
+                          else android.widget.Toast.makeText(this@MainActivity,"Conecta las luces antes de usar el acceso rápido",android.widget.Toast.LENGTH_SHORT).show()
+                      }
+                  }''')
+          change(act,'import kotlinx.coroutines.flow.map','import kotlinx.coroutines.flow.map\nimport kotlinx.coroutines.flow.first')
+          # Add app components and camera permission, avoiding any new dependency or network permission.
+          manifest=Path('app/src/main/AndroidManifest.xml')
+          change(manifest,'    <application','''    <uses-permission android:name="android.permission.CAMERA" />
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <queries><intent><action android:name="android.speech.action.RECOGNIZE_SPEECH" /></intent></queries>
+              <application''')
+          change(manifest,'    </application>','''        <activity android:name=".ArtemisShortcutActivity" android:exported="false" android:theme="@android:style/Theme.NoDisplay" />
+                  <receiver android:name=".ArtemisWidget" android:exported="false">
+                      <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE" /></intent-filter>
+                      <meta-data android:name="android.appwidget.provider" android:resource="@xml/artemis_widget_info" />
+                  </receiver>
+                  <service android:name=".ArtemisTile" android:exported="true" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE" android:label="ArtemisStation" android:icon="@drawable/artemis_icon">
+                      <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE" /></intent-filter>
+                  </service>
+                  <service android:name=".ArtemisNoticeListener" android:exported="true" android:label="ArtemisStation · luces" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter><action android:name="android.service.notification.NotificationListenerService" /></intent-filter>
+                  </service>
+              </application>''')
+          ET.parse(manifest)
+          (base/'ArtemisEvents.kt').write_text(r'''package com.example.elkbledom
+
+          import android.app.Activity
+          import android.app.PendingIntent
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProvider
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
+          import android.os.Bundle
+          import android.service.notification.NotificationListenerService
+          import android.service.notification.StatusBarNotification
+          import android.service.quicksettings.TileService
+          import android.service.quicksettings.Tile
+          import android.widget.RemoteViews
+          import kotlinx.coroutines.flow.MutableSharedFlow
+          import kotlinx.coroutines.flow.MutableStateFlow
+
+          object ArtemisEvents {
+              val notices = MutableSharedFlow<String>(extraBufferCapacity=8)
+              val shortcuts = MutableStateFlow<Int?>(null)
+          }
+          class ArtemisNoticeListener : NotificationListenerService() {
+              override fun onNotificationPosted(sbn: StatusBarNotification?) {
+                  val app = sbn?.packageName ?: return
+                  if (app in setOf("com.whatsapp","com.whatsapp.w4b","com.instagram.android","com.google.android.dialer","com.samsung.android.incallui")) ArtemisEvents.notices.tryEmit(app)
+              }
+          }
+          class ArtemisShortcutActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (intent.hasExtra("power")) ArtemisEvents.shortcuts.value = intent.getIntExtra("power",0)
+                  startActivity(Intent(this,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                  finish()
+              }
+          }
+          private fun shortcut(context: Context, on: Int?, code: Int): PendingIntent {
+              val intent = Intent(context,ArtemisShortcutActivity::class.java)
+              if (on != null) intent.putExtra("power",on)
+              return PendingIntent.getActivity(context,code,intent,PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+          }
+          class ArtemisWidget : AppWidgetProvider() {
+              override fun onUpdate(context: Context, manager: AppWidgetManager, ids: IntArray) {
+                  for (id in ids) {
+                      val view=RemoteViews(context.packageName,R.layout.artemis_widget)
+                      view.setOnClickPendingIntent(R.id.artemis_widget_on,shortcut(context,1,301))
+                      view.setOnClickPendingIntent(R.id.artemis_widget_off,shortcut(context,0,302))
+                      view.setOnClickPendingIntent(R.id.artemis_widget_open,shortcut(context,null,303))
+                      manager.updateAppWidget(id,view)
+                  }
+              }
+          }
+          class ArtemisTile : TileService() {
+              override fun onStartListening() { super.onStartListening(); qsTile?.let { it.state=Tile.STATE_INACTIVE; it.label="Artemis · alternar"; it.updateTile() } }
+              @Suppress("DEPRECATION")
+              override fun onClick() {
+                  super.onClick()
+                  val action = {
+                      if (Build.VERSION.SDK_INT >= 34) startActivityAndCollapse(shortcut(this,2,304))
+                      else startActivityAndCollapse(Intent(this,ArtemisShortcutActivity::class.java).putExtra("power",2).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                  }
+                  if (isLocked) unlockAndRun { action() } else action()
+              }
+          }
+          ''')
+          # Widget uses only standard RemoteViews-supported views.
+          res=Path('app/src/main/res'); (res/'xml').mkdir(exist_ok=True); (res/'layout').mkdir(exist_ok=True)
+          (res/'xml/artemis_widget_info.xml').write_text('''<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android" android:minWidth="180dp" android:minHeight="76dp" android:updatePeriodMillis="0" android:initialLayout="@layout/artemis_widget" android:resizeMode="horizontal" android:widgetCategory="home_screen"/>''')
+          (res/'layout/artemis_widget.xml').write_text('''<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="vertical" android:padding="8dp" android:background="#101014">
+          <TextView android:id="@+id/artemis_widget_open" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="ArtemisStation · Abrir" android:textColor="#B794FF" android:textSize="14sp" android:gravity="center" android:padding="4dp"/>
+          <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
+          <TextView android:id="@+id/artemis_widget_on" android:layout_width="0dp" android:layout_weight="1" android:layout_height="48dp" android:gravity="center" android:text="Encender" android:textColor="#FFFFFF" android:background="#35205C"/>
+          <TextView android:id="@+id/artemis_widget_off" android:layout_width="0dp" android:layout_weight="1" android:layout_height="48dp" android:gravity="center" android:text="Apagar" android:textColor="#FFFFFF" android:background="#24123D"/>
+          </LinearLayout></LinearLayout>''')
+          (base/'ui/ArtemisStudio.kt').write_text(r'''package com.example.elkbledom.ui
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.SurfaceTexture
+          import android.hardware.Camera
+          import android.provider.Settings
+          import android.speech.RecognizerIntent
+          import android.view.TextureView
+          import android.widget.Toast
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.rememberLauncherForActivityResult
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.horizontalScroll
+          import androidx.compose.foundation.rememberScrollState
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.viewinterop.AndroidView
+          import androidx.lifecycle.Lifecycle
+          import androidx.lifecycle.LifecycleEventObserver
+          import kotlinx.coroutines.delay
+
+          @Composable private fun ArtemisPanel(title: String, content: @Composable ColumnScope.() -> Unit) {
+              Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) { Text(title,style=MaterialTheme.typography.titleMedium,color=MaterialTheme.colorScheme.primary); content() } }
+          }
+          @Composable private fun ArtemisSwitch(label:String, value:Boolean, change:(Boolean)->Unit) {
+              Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) { Text(label,Modifier.weight(1f)); Switch(value,change) }
+          }
+          @Composable fun ArtemisMusicExtras(ui:UiState,vm:MainViewModel) {
+              ArtemisPanel("Artemis Live · Motor musical") {
+                  ArtemisSwitch("Ambiente automático con micrófono",ui.artemisLive,vm::artemisSetLive)
+                  Text("Tras un instante de silencio, vuelve suavemente al color ambiental. Reacciona al sonido, no identifica canciones.",style=MaterialTheme.typography.bodySmall)
+                  ArtemisSwitch("Ganancia automática",ui.artemisAdaptive,vm::artemisSetAdaptive)
+                  Text("Umbral de ruido: ${(ui.artemisNoise*100).toInt()}%")
+                  Slider(ui.artemisNoise,vm::artemisSetNoise,valueRange=0.01f..0.20f)
+                  Text("El umbral funciona en Live o con ganancia automática.",style=MaterialTheme.typography.bodySmall)
+                  Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                      listOf("Graves" to ui.freqData.bass,"Medios" to ui.freqData.mid,"Agudos" to ui.freqData.high).forEach { (name,level) ->
+                          Column(Modifier.weight(1f)) { Text(name,style=MaterialTheme.typography.labelSmall); Box(Modifier.fillMaxWidth().height(8.dp).background(Color(0xFF24123D))) { Box(Modifier.fillMaxWidth(level.coerceIn(0f,1f)).fillMaxHeight().background(Color(0xFFB794FF))) } }
+                      }
+                  }
+              }
+          }
+          @Composable fun ArtemisScreenExtras(ui:UiState,vm:MainViewModel) {
+              ArtemisPanel("Perfiles Ambilight") {
+                  Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                      listOf("Original","Cine","Gaming").forEachIndexed { i,name -> FilterChip(ui.artemisScreenProfile==i,{vm.artemisScreenProfile(i)},{Text(name)}) }
+                  }
+                  Text("Cine: transiciones lentas. Gaming: menos suavizado, misma frecuencia segura de Bluetooth.",style=MaterialTheme.typography.bodySmall)
+              }
+          }
+          private data class Atmosphere(val name:String,val colors:List<Int>,val seconds:Float,val style:String="Suave")
+          private val atmospheres=listOf(
+              Atmosphere("Tormenta",listOf(0x080D40,0x253D98,0x624AC0),2.8f,"Pulso"),
+              Atmosphere("Chimenea",listOf(0x6B1000,0xEE4200,0xFF8A15),1.7f),
+              Atmosphere("Océano",listOf(0x041D75,0x007F9C,0x0DBBB0),4f),
+              Atmosphere("Nebulosa",listOf(0x6328CE,0xE032A8,0x173EC9),5f),
+              Atmosphere("Synthwave",listOf(0x9D0B95,0xEF176C,0x1168DF),3f),
+              Atmosphere("Amanecer",listOf(0x36101C,0xF76E36,0xFFD08C),16f),
+              Atmosphere("Aurora",listOf(0x1264C0,0x079A58,0x7625B0),5f),
+              Atmosphere("Cinema",listOf(0x160E36,0x1D2445,0x28203B),10f)
+          )
+          private fun toHex(n:Int)="#%06X".format(n and 0xFFFFFF)
+          private fun parseHex(s:String)=s.trim().removePrefix("#").takeIf { it.length==6 }?.toIntOrNull(16)?.takeIf { it in 0..0xFFFFFF }
+          @Composable fun ArtemisStudio(ui:UiState,vm:MainViewModel) {
+              val ctx=LocalContext.current
+              ArtemisPanel("Escenas animadas") {
+                  atmospheres.chunked(2).forEach { group -> Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                      group.forEach { item -> FilledTonalButton({vm.artemisAnimation(item.name,item.colors,item.seconds,item.style)},modifier=Modifier.weight(1f),enabled=ui.isPoweredOn) { Text(item.name) } }
+                  } }
+                  Text("Colores sucesivos de toda la tira, sin destellos rápidos.",style=MaterialTheme.typography.bodySmall)
+              }
+              var name by remember { mutableStateOf(vm.artemisStudioName()) }
+              var colors by remember { mutableStateOf(vm.artemisStudioColors().map(::toHex)) }
+              var seconds by remember { mutableStateOf(vm.artemisStudioSeconds()) }
+              var transition by remember { mutableStateOf(vm.artemisStudioTransition()) }
+              val parsed=colors.map(::parseHex)
+              ArtemisPanel("Artemis Studio · Tu animación") {
+                  OutlinedTextField(name,{name=it.take(40)},label={Text("Nombre")},singleLine=true,modifier=Modifier.fillMaxWidth())
+                  colors.forEachIndexed { i,c -> Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                      Box(Modifier.size(36.dp).clip(RoundedCornerShape(8.dp)).background(Color((parsed[i] ?: 0) or 0xFF000000.toInt())))
+                      OutlinedTextField(c,{v->colors=colors.mapIndexed { j,old -> if(i==j) v.take(7) else old }},label={Text("Color ${i+1} · HEX")},singleLine=true,isError=parsed[i]==null,modifier=Modifier.weight(1f))
+                  } }
+                  Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(5.dp)) {
+                      listOf("Suave","Pulso","Directa").forEach { t -> FilterChip(transition==t,{transition=t},{Text(t)}) }
+                  }
+                  Text("Duración por color: ${"%.1f".format(seconds)} s")
+                  Slider(seconds,{seconds=it},valueRange=0.8f..20f)
+                  Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                      Button({vm.artemisAnimation("Studio · "+name.ifBlank { "Mi animación" },parsed.filterNotNull(),seconds,transition)},enabled=parsed.all { it!=null } && ui.isPoweredOn) { Text("Reproducir") }
+                      FilledTonalButton({vm.artemisSaveStudio(name,parsed.filterNotNull(),seconds,transition); Toast.makeText(ctx,"Animación guardada",Toast.LENGTH_SHORT).show()},enabled=parsed.all { it!=null }) { Text("Guardar") }
+                  }
+              }
+              var minutes by remember { mutableStateOf(15f) }
+              ArtemisPanel("Artemis Sleep") {
+                  Text("Apagar gradualmente en ${minutes.toInt()} min")
+                  Slider(minutes,{minutes=it},valueRange=1f..120f,steps=118)
+                  Button({vm.artemisSleep(minutes.toInt())},enabled=ui.isPoweredOn) { Text("Iniciar descanso") }
+                  Text("Mantén la aplicación activa; no es una alarma garantizada si Android cierra el proceso.",style=MaterialTheme.typography.bodySmall)
+              }
+              ArtemisPanel("Notificaciones luminosas") {
+                  ArtemisSwitch("Pulsos de notificaciones",ui.artemisNotifications,vm::artemisEnableNotices)
+                  FilledTonalButton({runCatching { ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }.onFailure { Toast.makeText(ctx,"Ajuste no disponible",Toast.LENGTH_SHORT).show() }}) { Text("Autorizar acceso en Android") }
+                  Text("WhatsApp: verde · Instagram: rosa · llamadas compatibles: azul. Solo se usa el identificador de la app, no el contenido. No interrumpe música, cámara ni Ambilight. Actívalo en cada sesión.",style=MaterialTheme.typography.bodySmall)
+              }
+              ArtemisCameraPanel(ui,vm)
+              val voice=rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+                  if(result.resultCode==Activity.RESULT_OK) result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.let { Toast.makeText(ctx,vm.artemisVoice(it),Toast.LENGTH_LONG).show() }
+              }
+              ArtemisPanel("Voz · Pulsar para hablar") {
+                  Button({runCatching { voice.launch(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,RecognizerIntent.LANGUAGE_MODEL_FREE_FORM).putExtra(RecognizerIntent.EXTRA_LANGUAGE,"es-CO").putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE,true)) }.onFailure { Toast.makeText(ctx,"No hay reconocedor de voz disponible",Toast.LENGTH_LONG).show() }}) { Text("Hablar") }
+                  Text("Ej.: «luces moradas», «brillo 30», «apagar». Android decide si el reconocedor puede funcionar sin Internet. No escucha permanentemente.",style=MaterialTheme.typography.bodySmall)
+              }
+              ArtemisPanel("Accesos de Android") { Text("Añade el widget ArtemisStation desde la pantalla de inicio; los botones abren la app y ejecutan la orden cuando hay conexión. Añade ArtemisStation al panel de ajustes rápidos para alternar encendido y apagado; abre la app y usa su estado de conexión.",style=MaterialTheme.typography.bodySmall) }
+          }
+          @Composable private fun ArtemisCameraPanel(ui:UiState,vm:MainViewModel) {
+              val ctx=LocalContext.current
+              var active by remember { mutableStateOf(false) }
+              var view by remember { mutableStateOf<ArtemisCameraView?>(null) }
+              val permission=rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted -> if(granted) active=vm.artemisBeginCamera() }
+              val activity=ctx as? ComponentActivity
+              DisposableEffect(activity,vm) {
+                  val observer=LifecycleEventObserver { _,event -> if(event==Lifecycle.Event.ON_STOP) { active=false; view?.closeCamera(); vm.artemisEndCamera() } }
+                  activity?.lifecycle?.addObserver(observer)
+                  onDispose { activity?.lifecycle?.removeObserver(observer); view?.closeCamera(); vm.artemisEndCamera() }
+              }
+              LaunchedEffect(ui.artemisExtra) { if(ui.artemisExtra!="CamLight") active=false }
+              ArtemisPanel("CamLight · Cámara ambiental") {
+                  if(active && ui.artemisExtra=="CamLight") {
+                      AndroidView(factory={ c -> ArtemisCameraView(c).also { view=it } },modifier=Modifier.fillMaxWidth().height(180.dp))
+                      LaunchedEffect(view,active) {
+                          while(active) {
+                              val camera=view
+                              if(camera!=null && camera.isAvailable) {
+                                  if(camera.failed) { Toast.makeText(ctx,"No se pudo abrir la cámara",Toast.LENGTH_SHORT).show(); active=false; vm.artemisEndCamera(); break }
+                                  val bitmap=runCatching { camera.getBitmap(24,24) }.getOrNull()
+                                  if(bitmap!=null) { var r=0;var g=0;var b=0; for(y in 0 until 24) for(x in 0 until 24) { val p=bitmap.getPixel(x,y);r+=android.graphics.Color.red(p);g+=android.graphics.Color.green(p);b+=android.graphics.Color.blue(p) };bitmap.recycle();vm.artemisCameraColor(((r/576) shl 16) or ((g/576) shl 8) or (b/576)) }
+                              }
+                              delay(300L)
+                          }
+                      }
+                      Button({active=false;view?.closeCamera();vm.artemisEndCamera()}) { Text("Cerrar cámara") }
+                  } else Button({if(ctx.checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED) active=vm.artemisBeginCamera() else permission.launch(Manifest.permission.CAMERA)},enabled=ui.isPoweredOn) { Text("Activar cámara") }
+                  Text("Toma el color medio de la imagen en directo. No guarda fotos. Se detiene al salir de esta sección.",style=MaterialTheme.typography.bodySmall)
+              }
+          }
+          @Suppress("DEPRECATION")
+          private class ArtemisCameraView(context:Context):TextureView(context),TextureView.SurfaceTextureListener {
+              private var camera:Camera?=null
+              var failed=false; private set
+              init { surfaceTextureListener=this }
+              override fun onSurfaceTextureAvailable(surface:SurfaceTexture,width:Int,height:Int) {
+                  try { camera=Camera.open(); camera?.setDisplayOrientation(90);camera?.setPreviewTexture(surface);camera?.startPreview() }
+                  catch(e:Exception) { failed=true;closeCamera() }
+              }
+              override fun onSurfaceTextureSizeChanged(surface:SurfaceTexture,width:Int,height:Int) {}
+              override fun onSurfaceTextureUpdated(surface:SurfaceTexture) {}
+              override fun onSurfaceTextureDestroyed(surface:SurfaceTexture):Boolean { closeCamera();return true }
+              fun closeCamera() { val c=camera;camera=null;runCatching { c?.stopPreview() };runCatching { c?.release() } }
+              override fun onDetachedFromWindow() { closeCamera();super.onDetachedFromWindow() }
+          }
+          ''')
+          gradle=Path('app/build.gradle.kts')
+          change(gradle,'applicationId = "com.example.elkbledom.artemisstation.ambilight"','applicationId = "com.example.elkbledom.artemisstation.v3"')
+          change(gradle,'versionName = "2.1.1-ambilight-preview"','versionName = "3.0-preview"')
+          change(gradle,'versionCode = 3','versionCode = 4')
+          assert all(hashlib.sha256(p.read_bytes()).hexdigest()==h for p,h in protected.items()), 'BLE files changed'
+          assert send_body()==original_send,'send() changed'
+          for p in [manifest,res/'xml/artemis_widget_info.xml',res/'layout/artemis_widget.xml']: ET.parse(p)
+          print('ArtemisStation 3.0 aplicado. Protocolo, gestor BLE y send() idénticos a 2.1.1.')
+          PY
+      - name: Mejorar suavizado y segundo plano ArtemisStation 3.1
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, hashlib, xml.etree.ElementTree as ET
+          base=Path('app/src/main/java/com/example/elkbledom')
+          vm=base/'ui/MainViewModel.kt'; ui=base/'ui/MainScreen.kt'; act=base/'MainActivity.kt'; studio=base/'ui/ArtemisStudio.kt'
+          manifest=Path('app/src/main/AndroidManifest.xml'); gradle=Path('app/build.gradle.kts')
+          protected={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in (base/'ble/BleManager.kt',base/'ble/ELKBledomProtocol.kt')}
+          def change(p,a,b):
+              s=p.read_text(); n=s.count(a)
+              if n!=1: raise RuntimeError(f'3.1 anchor {p.name}: {a[:100]!r} ({n})')
+              p.write_text(s.replace(a,b,1))
+          def region(p,pattern,replacement):
+              s=p.read_text(); matches=list(re.finditer(pattern,s,re.M|re.S))
+              if len(matches)!=1: raise RuntimeError(f'3.1 region {p.name}: {pattern[:100]} ({len(matches)})')
+              m=matches[0]; p.write_text(s[:m.start()]+replacement+s[m.end():])
+          # Disable the optional speech UI; no recognition provider required.
+          region(studio,r'^    val voice=rememberLauncherForActivityResult\(ActivityResultContracts\.StartActivityForResult\(\)\).*?(?=^    ArtemisPanel\("Accesos de Android"\))','')
+          change(studio,'import android.speech.RecognizerIntent\n','')
+          region(vm,r'^    fun artemisVoice\(command: String\): String \{.*?^    \}\n','')
+          change(manifest,'    <queries><intent><action android:name="android.speech.action.RECOGNIZE_SPEECH" /></intent></queries>\n','')
+          # Keep separate signing identity, so installed 3.0 can remain as a fallback.
+          change(gradle,'applicationId = "com.example.elkbledom.artemisstation.v3"','applicationId = "com.example.elkbledom.artemisstation.v31"')
+          change(gradle,'versionName = "3.0-preview"','versionName = "3.1-smooth-preview"')
+          change(gradle,'versionCode = 4','versionCode = 5')
+          # Keep a process-scoped VM; activity recreation no longer tears down BLE/audio jobs.
+          change(act,'private val viewModel: MainViewModel by viewModels()','private val viewModel: MainViewModel by lazy { ArtemisSession.model(application) }')
+          # A separate foreground service is necessary for connected-device and microphone work.
+          change(manifest,'    <application','''    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application''')
+          change(manifest,'    </application>','''        <service android:name=".ArtemisConnectionService" android:exported="false"
+                      android:foregroundServiceType="connectedDevice|microphone" />
+              </application>''')
+          (base/'ArtemisConnectionService.kt').write_text(r'''package com.example.elkbledom
+
+          import android.Manifest
+          import android.app.Application
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.IBinder
+          import androidx.core.app.NotificationCompat
+          import androidx.lifecycle.ViewModelProvider
+          import androidx.lifecycle.ViewModelStore
+          import com.example.elkbledom.ui.MainViewModel
+          import com.example.elkbledom.ui.AudioMode
+          import com.example.elkbledom.ble.ConnectionState
+          import kotlinx.coroutines.*
+          import kotlinx.coroutines.flow.map
+          import kotlinx.coroutines.flow.distinctUntilChanged
+
+          object ArtemisSession {
+              private val store = ViewModelStore()
+              fun model(app: Application): MainViewModel = ViewModelProvider(
+                  store, ViewModelProvider.AndroidViewModelFactory.getInstance(app)
+              )[MainViewModel::class.java]
+              fun start(context: Context, microphone: Boolean = false) {
+                  val intent = Intent(context, ArtemisConnectionService::class.java).putExtra("mic", microphone)
+                  try {
+                      if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
+                      else context.startService(intent)
+                  } catch (e: Exception) {
+                      android.util.Log.w("ArtemisSession", "Background service could not start", e)
+                  }
+              }
+          }
+          class ArtemisConnectionService : Service() {
+              private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+              private var watcher: Job? = null
+              private var mic = false
+              private val vm by lazy { ArtemisSession.model(application) }
+              override fun onBind(intent: Intent?): IBinder? = null
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == "artemis.stop") {
+                      vm.endBackgroundSession(); stopSelf(); return START_NOT_STICKY
+                  }
+                  try {
+                      // Only a user-started microphone session requests the while-in-use type.
+                      val requested = intent?.getBooleanExtra("mic", false) == true
+                      mic = requested && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                      foreground(mic)
+                  } catch (e: Exception) {
+                      android.util.Log.e("ArtemisSession", "Foreground service failed", e)
+                      stopSelf(); return START_NOT_STICKY
+                  }
+                  if (watcher == null) watcher = scope.launch {
+                      vm.ui.map { Triple(it.connectionState, it.isMusicSync, it.audioMode) }
+                          .distinctUntilChanged().collect { (state, music, audio) ->
+                              if (mic && (!music || audio != AudioMode.MIC)) {
+                                  mic = false; runCatching { foreground(false) }
+                              }
+                              // Allow existing automatic reconnect attempts to finish.
+                              if (state == ConnectionState.DISCONNECTED || state == ConnectionState.ERROR) {
+                                  launch {
+                                      delay(15000L)
+                                      val s=vm.ui.value.connectionState
+                                      if (s==ConnectionState.DISCONNECTED || s==ConnectionState.ERROR) stopSelf()
+                                  }
+                              }
+                          }
+                  }
+                  return START_NOT_STICKY
+              }
+              private fun foreground(useMic: Boolean) {
+                  val manager=getSystemService(NotificationManager::class.java)
+                  if (Build.VERSION.SDK_INT >= 26) manager.createNotificationChannel(NotificationChannel("artemis_connection", "Conexión ArtemisStation", NotificationManager.IMPORTANCE_LOW))
+                  val open=PendingIntent.getActivity(this,501,Intent(this,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                  val stop=PendingIntent.getService(this,502,Intent(this,ArtemisConnectionService::class.java).setAction("artemis.stop"),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                  val notice=NotificationCompat.Builder(this,"artemis_connection")
+                      .setSmallIcon(android.R.drawable.ic_menu_manage).setContentTitle("ArtemisStation")
+                      .setContentText(if(useMic) "Sincronización con micrófono activa" else "Control Bluetooth en segundo plano")
+                      .setContentIntent(open).setOngoing(true).setSilent(true)
+                      .addAction(android.R.drawable.ic_menu_close_clear_cancel,"Desconectar",stop).build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      var types=ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+                      if (useMic && Build.VERSION.SDK_INT >= 30) types=types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                      startForeground(1031,notice,types)
+                  } else startForeground(1031,notice)
+              }
+              override fun onDestroy() { scope.cancel(); super.onDestroy() }
+          }
+          ''')
+          # Keep the already-working projection service, but move cleanup to the session's VM.
+          region(act,r'^        // Stop the projection service .*?(?=^        setContent \{)', '''        lifecycleScope.launch {
+                      repeatOnLifecycle(Lifecycle.State.STARTED) {
+                          viewModel.ui.map { it.connectionState == com.example.elkbledom.ble.ConnectionState.CONNECTED }
+                              .distinctUntilChanged().collect { connected ->
+                                  if (connected && !(viewModel.ui.value.isMusicSync && viewModel.ui.value.audioMode == AudioMode.MIC))
+                                      ArtemisSession.start(this@MainActivity)
+                              }
+                      }
+                  }
+          ''')
+          # Optional notification permission, separate from mandatory BLE/audio gate.
+          change(act,'    private val enableBtLauncher = registerForActivityResult(','''    private val noticePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { _ -> }
+              private fun requestNoticeOnce() {
+                  if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                      val p=getSharedPreferences("artemis_background",MODE_PRIVATE)
+                      if (!p.getBoolean("noticeAsked",false)) { p.edit().putBoolean("noticeAsked",true).apply(); noticePermission.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                  }
+              }
+              private val enableBtLauncher = registerForActivityResult(''')
+          change(act,'if (permissionsGranted) checkBluetooth()','if (permissionsGranted) { checkBluetooth(); requestNoticeOnce() }')
+          # Add explicit cleanup on session disconnect; no forced light-off command.
+          change(vm,'    private fun artemisStopExtras() {','    private fun artemisStopExtras() {\n        artemisFadeJob?.cancel(); artemisFadeJob=null')
+          change(vm,'    private var artemisJob: Job? = null','''    private var artemisFadeJob: Job? = null
+              private var artemisLastRgb: Int? = null
+              private var artemisJob: Job? = null''')
+          change(vm,'    val artemisExtra: String = "",','''    val artemisSmooth: Float = 0.65f,
+              val artemisExtra: String = "",''')
+          change(vm,'artemisAdaptive = prefs.getBoolean("artemisAdaptive", false),','artemisSmooth = prefs.getFloat("artemisSmooth",0.65f).coerceIn(0f,1f),\n                      artemisAdaptive = prefs.getBoolean("artemisAdaptive", false),')
+          change(vm,'musicSmooth = prefs.getBoolean("musicSmooth", false),','musicSmooth = prefs.getBoolean("musicSmooth", true),')
+          change(vm,'    private fun artemisReady()', '''    fun artemisSetSmooth(value: Float) {
+                  val v=value.coerceIn(0f,1f); prefs.edit().putFloat("artemisSmooth",v).apply()
+                  _ui.update { it.copy(artemisSmooth=v) }
+              }
+              fun endBackgroundSession() {
+                  disconnect()
+                  _ui.update { it.copy(isMusicSync=false,isScreenSync=false,artemisLive=false,artemisNotifications=false,selectedPattern=LedPattern.SOLID) }
+                  clearProjection()
+                  getApplication<Application>().stopService(android.content.Intent(getApplication<Application>(),com.example.elkbledom.MediaProjectionService::class.java))
+              }
+              private fun artemisReady()''')
+          # Session-level capture cleanup continues even when Activity is destroyed.
+          change(vm,'    init {\n        viewModelScope.launch {\n            com.example.elkbledom.ArtemisEvents.notices.collect', '''    init {
+                  viewModelScope.launch {
+                      var wasCapturing=false
+                      ui.collect { s ->
+                          val capturing=s.isScreenSync || (s.isMusicSync && s.audioMode==AudioMode.PLAYBACK)
+                          if (!capturing && wasCapturing) {
+                              clearProjection()
+                              getApplication<Application>().stopService(android.content.Intent(getApplication<Application>(),com.example.elkbledom.MediaProjectionService::class.java))
+                          }
+                          wasCapturing=capturing
+                      }
+                  }
+                  viewModelScope.launch {
+                      com.example.elkbledom.ArtemisEvents.notices.collect''')
+          # On a new connection don't assume the last requested colour is the physical state.
+          change(vm,'if (state == ConnectionState.CONNECTED) {\n                    retryCount = 0','if (state == ConnectionState.CONNECTED) {\n                    artemisLastRgb=null\n                    retryCount = 0')
+          # Explicit disconnect should stop the service and reset mode flags.
+          text=vm.read_text()
+          pattern=r'(?ms)(^    fun disconnect\(\) \{.*?^        bleManager\.disconnect\(\))(?=\s*^    \})'
+          found=list(re.finditer(pattern,text))
+          assert len(found)==1, 'disconnect anchor'
+          m=found[0]
+          vm.write_text(text[:m.end()]+'''
+                  _ui.update { it.copy(isMusicSync=false,isScreenSync=false,artemisLive=false,selectedPattern=LedPattern.SOLID) }
+                  clearProjection()
+                  getApplication<Application>().stopService(android.content.Intent(getApplication<Application>(),com.example.elkbledom.ArtemisConnectionService::class.java))'''+text[m.end():])
+          # Request mic foreground type before starting recorder, while activity is visible.
+          change(vm,'    private fun startMusicSync() {\n        musicSyncJob?.cancel()','''    private fun startMusicSync() {
+                  musicSyncJob?.cancel()
+                  if (_ui.value.audioMode == AudioMode.MIC && _ui.value.connectionState == ConnectionState.CONNECTED)
+                      com.example.elkbledom.ArtemisSession.start(getApplication<Application>(), true)''')
+          # Artemis Live respects currently selected source (internal audio or microphone).
+          change(vm,'selectPattern(LedPattern.SOLID); setAudioMode(AudioMode.MIC); setMusicSync(true)','selectPattern(LedPattern.SOLID); setMusicSync(true)')
+          change(vm,'private fun restartMusicSync() { stopMusicSync(); startMusicSync() }','private fun restartMusicSync() { val live=_ui.value.artemisLive; stopMusicSync(); _ui.update { it.copy(artemisLive=live) }; startMusicSync() }')
+          # Explicit playback failure should stop the capture service through session state observer.
+          # Audio source uses MediaProjection token only: existing AudioAnalyzer.streamPlayback.
+          # Do not create a virtual display in playback mode, nor try to circumvent capture policy.
+          # Keep timing/format of proven send(), just remember accepted outbound RGB targets.
+          change(vm,'            lastBjWrite = now\n        }\n        bleManager.sendCommand(cmd)','''            lastBjWrite = now
+                      if (cmd.size == 8 && cmd[0] == 0x69.toByte() && cmd[1] == 0x96.toByte() && cmd[2] == 0x05.toByte() && cmd[3] == 0x02.toByte()) {
+                          artemisLastRgb = ((cmd[4].toInt() and 255) shl 16) or ((cmd[5].toInt() and 255) shl 8) or (cmd[6].toInt() and 255)
+                      }
+                  }
+                  bleManager.sendCommand(cmd)''')
+          # Fade static colour and brightness. Leave power-off and deliberate flash effects alone.
+          region(vm,r'^    private fun applyCurrentColor\(\) \{.*?^    \}\n',r'''    private fun applyCurrentColor() {
+                  val s=_ui.value
+                  if (s.isMusicSync || s.isScreenSync || s.selectedPattern!=LedPattern.SOLID || s.artemisExtra.isNotEmpty()) return
+                  val (r,g,b)=hsvToRgb(s.hue,s.saturation,s.colorValue)
+                  val variant=bleManager.protocolVariant.value
+                  if (variant!=ProtocolVariant.BJ_LED) { send(ELKBledomProtocol.setColor(r,g,b,variant)); return }
+                  artemisFadeJob?.cancel()
+                  if (!artemisReady()) return
+                  val gain=s.brightness/100f
+                  val target=((r*gain).toInt() shl 16) or ((g*gain).toInt() shl 8) or (b*gain).toInt()
+                  val from=artemisLastRgb ?: target
+                  val duration=if (s.artemisSmooth<0.01f || from==target) 0L else (250+1250*s.artemisSmooth).toLong()
+                  artemisFadeJob=viewModelScope.launch {
+                      val start=android.os.SystemClock.elapsedRealtime()
+                      while (artemisReady() && !_ui.value.isMusicSync && !_ui.value.isScreenSync && _ui.value.selectedPattern==LedPattern.SOLID && _ui.value.artemisExtra.isEmpty()) {
+                          val elapsed=android.os.SystemClock.elapsedRealtime()-start
+                          val t=if(duration==0L) 1f else (elapsed.toFloat()/duration).coerceIn(0f,1f)
+                          // Preserve the original 100ms write limiter, even for the final frame.
+                          if(android.os.SystemClock.elapsedRealtime()-lastBjWrite>=100L) {
+                              val rgb=artemisMix(from,target,t*t*(3f-2f*t))
+                              send(ELKBledomProtocol.setColor(rgb shr 16 and 255,rgb shr 8 and 255,rgb and 255,variant))
+                              if(t>=1f) break
+                          }
+                          delay(110L)
+                      }
+                  }
+              }
+          ''')
+          # Lower default jumpiness; use a float screen filter to avoid integer rounding stalls.
+          change(vm,'val alpha = if (liveIdle) 0.12f else if (s.artemisLive) 0.35f else if (s.musicSmooth || s.isAmbilightSmooth) 0.2f else 1f','val alpha = if (liveIdle) 0.12f else (1f - 0.88f * s.artemisSmooth).coerceIn(0.12f,1f) * (if (s.musicSmooth || s.isAmbilightSmooth) 0.70f else 1f)')
+          change(vm,'val alpha = when(s.artemisScreenProfile) { 1 -> 0.09f; 2 -> 0.70f; else -> if (s.isAmbilightSmooth) 0.07f else 0.25f }','val alpha = when(s.artemisScreenProfile) { 1 -> 0.12f; 2 -> 0.65f; else -> if (s.isAmbilightSmooth) 0.10f else (0.75f - 0.60f*s.artemisSmooth).coerceIn(0.15f,0.75f) }')
+          for c in 'rgb':
+              change(vm,f'val {c} = (s.screen{c.upper()} + alpha * (color.{c} - s.screen{c.upper()})).toInt()',f'val {c} = artemisScreenChannel(s.screen{c.upper()}, color.{c}, alpha)')
+          change(vm,'    private fun artemisReady()', '''    private fun artemisScreenChannel(old: Int, target: Int, alpha: Float): Int {
+                  val delta=target-old
+                  if(delta==0) return old
+                  val step=(delta*alpha).toInt().let { if(it==0) if(delta>0) 1 else -1 else it }
+                  return (old+step).coerceIn(0,255)
+              }
+              private fun artemisReady()''')
+          # Make the new controls visible and persist user preference.
+          change(ui,'BrightnessCard(ui.brightness, vm::setBrightness)','''BrightnessCard(ui.brightness, vm::setBrightness)
+                                  ArtemisSmoothControl(ui,vm)''')
+          change(studio,'@Composable fun ArtemisMusicExtras(ui:UiState,vm:MainViewModel) {','''@Composable fun ArtemisSmoothControl(ui:UiState,vm:MainViewModel) {
+              ArtemisPanel("Transiciones · Smooth") {
+                  Text("Suavizado: ${(ui.artemisSmooth*100).toInt()}%")
+                  Slider(ui.artemisSmooth,vm::artemisSetSmooth,valueRange=0f..1f)
+                  Text("0%: respuesta rápida · 100%: transiciones lentas. Se aplica a color, brillo y música; Cine y Gaming conservan sus perfiles.",style=MaterialTheme.typography.bodySmall)
+                  Text("Bluetooth puede seguir activo al cambiar de app. Usa Desconectar en la notificación para finalizar la sesión.",style=MaterialTheme.typography.bodySmall)
+              }
+          }
+          @Composable fun ArtemisMusicExtras(ui:UiState,vm:MainViewModel) {
+              ArtemisSmoothControl(ui,vm)
+              ArtemisPanel("Audio interno · Spotify y otras apps") {
+                  Text("Selecciona Audio del teléfono y activa la sincronización. Android pide autorización de captura, pero este modo analiza solo audio; no captura imágenes. Si el reproductor no permite capturar su audio, usa Micrófono.",style=MaterialTheme.typography.bodySmall)
+                  Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                      FilterChip(ui.audioMode==AudioMode.MIC,{vm.setAudioMode(AudioMode.MIC)},{Text("Micrófono")})
+                      FilterChip(ui.audioMode==AudioMode.PLAYBACK,{vm.setAudioMode(AudioMode.PLAYBACK)},{Text("Audio interno")},enabled=ui.isPlaybackSupported)
+                  }
+                  ArtemisSwitch("Sincronizar audio",ui.isMusicSync,vm::setMusicSync)
+              }''')
+          change(studio,'Ambiente automático con micrófono','Ambiente automático con la fuente elegida')
+          change(studio,'Mantén la aplicación activa; no es una alarma garantizada si Android cierra el proceso.','Puede funcionar en segundo plano mientras la sesión siga activa; no es una alarma garantizada si Android cierra el proceso.')
+          # No new Internet/notification-reader permissions. Preserve existing 3.0 notification feature.
+          ET.parse(manifest)
+          assert all(hashlib.sha256(p.read_bytes()).hexdigest()==h for p,h in protected.items()),'BLE protocol or manager changed'
+          assert 'now - lastBjWrite < 100L' in vm.read_text()
+          assert 'streamPlayback(mediaProjection!!)' in vm.read_text()
+          print('ArtemisStation 3.1 applied; BLE protocol and manager unchanged; background and smoothing added.')
+          PY
+      - name: ArtemisStation 4.0 Universe - interfaz, efectos y sesion
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re, hashlib, xml.etree.ElementTree as ET
+          base=Path('app/src/main/java/com/example/elkbledom')
+          vm=base/'ui/MainViewModel.kt'; ui=base/'ui/MainScreen.kt'; studio=base/'ui/ArtemisStudio.kt'; svc=base/'ArtemisConnectionService.kt'; act=base/'MainActivity.kt'; manifest=Path('app/src/main/AndroidManifest.xml'); gradle=Path('app/build.gradle.kts')
+          protected={p:hashlib.sha256(p.read_bytes()).hexdigest() for p in (base/'ble/BleManager.kt',base/'ble/ELKBledomProtocol.kt')}
+          def change(p,a,b):
+              s=p.read_text(); n=s.count(a)
+              if n!=1: raise RuntimeError(f'Universe anchor {p.name}: {a[:100]!r} ({n})')
+              p.write_text(s.replace(a,b,1))
+          change(gradle,'applicationId = "com.example.elkbledom.artemisstation.v31"','applicationId = "com.example.elkbledom.artemisstation.v4"')
+          change(gradle,'versionName = "3.1-smooth-preview"','versionName = "4.0-universe-preview"')
+          change(gradle,'versionCode = 5','versionCode = 6')
+          change(gradle,'    implementation(libs.androidx.material3)','    implementation("androidx.compose.foundation:foundation")\n    implementation(libs.androidx.material3)')
+          change(manifest,'    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />','    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />')
+          # Start session at explicit connection, not only after a visible Activity sees CONNECTED.
+          change(vm,'    fun connectTo(device: BluetoothDevice) {','''    fun connectTo(device: BluetoothDevice) {
+                  com.example.elkbledom.ArtemisSession.start(getApplication<Application>())''')
+          # Use the existing reconnection logic, and avoid service termination during the bounded retry window.
+          change(svc,'delay(15000L)','delay(60000L)')
+          change(svc,'val manager=getSystemService(NotificationManager::class.java)','val manager=checkNotNull(getSystemService(NotificationManager::class.java))')
+          # Hold CPU only while an animated effect or microphone is active, with a renewable timeout.
+          change(svc,'    private var mic = false','''    private var mic = false
+              private val cpuLock by lazy { (getSystemService(POWER_SERVICE) as android.os.PowerManager).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK,"ArtemisStation:effects").apply { setReferenceCounted(false) } }
+              private var cpuJob: Job? = null
+              private fun keepCpu(active:Boolean) {
+                  if(active && cpuJob==null) cpuJob=scope.launch {
+                      while(isActive) {
+                          if(cpuLock.isHeld) cpuLock.release()
+                          cpuLock.acquire(660000L)
+                          delay(600000L)
+                      }
+                  }
+                  if(!active) { cpuJob?.cancel(); cpuJob=null; if(cpuLock.isHeld) cpuLock.release() }
+              }''')
+          change(svc,'        if (watcher == null) watcher = scope.launch {','''        if(cpuWatcher==null) cpuWatcher=scope.launch {
+                      vm.ui.map { s -> s.connectionState==ConnectionState.CONNECTED && s.isPoweredOn && (s.isMusicSync || s.isScreenSync || s.artemisExtra.isNotEmpty() || s.selectedPattern!=com.example.elkbledom.ble.LedPattern.SOLID) }.distinctUntilChanged().collect { keepCpu(it) }
+                  }
+                  if (watcher == null) watcher = scope.launch {''')
+          change(svc,'    private var watcher: Job? = null','    private var watcher: Job? = null\n    private var cpuWatcher: Job? = null')
+          change(svc,'override fun onDestroy() { scope.cancel(); super.onDestroy() }','override fun onDestroy() { keepCpu(false); scope.cancel(); super.onDestroy() }')
+          # When projection stops (including device lock), restore static light, not a black final frame.
+          change(vm,'                wasCapturing=capturing','''                if (!capturing && wasCapturing) {
+                              viewModelScope.launch {
+                                  delay(200L)
+                                  if (artemisReady() && !_ui.value.isMusicSync && !_ui.value.isScreenSync && _ui.value.artemisExtra.isEmpty() && _ui.value.selectedPattern==LedPattern.SOLID) applyCurrentColor()
+                              }
+                          }
+                          wasCapturing=capturing''')
+          # Restore the user's static colour after a genuine reconnection, never on a first BJ handshake.
+          change(vm,'    private var artemisLastRgb: Int? = null','    private var artemisLastRgb: Int? = null\n    private var universeRestore = false\n    private var universeFilter: Int? = null')
+          change(vm,'if (previous == ConnectionState.CONNECTED) {','if (previous == ConnectionState.CONNECTED) {\n                        universeRestore = _ui.value.isPoweredOn')
+          change(vm,'                    retryCount = 0\n                    retryEnabled = true','''                    retryCount = 0
+                              retryEnabled = true
+                              if (universeRestore) {
+                                  universeRestore=false
+                                  viewModelScope.launch { delay(350L); if(artemisReady()) applyCurrentColor() }
+                              }''')
+          change(vm,'    fun disconnect() {\n        artemisStopExtras()','    fun disconnect() {\n        universeRestore=false\n        artemisStopExtras()')
+          change(vm,'    private fun artemisStopExtras() {','    private fun artemisStopExtras() {\n        universeFilter=null')
+          # Start effects gently from the last known physical target. Existing send limiter untouched.
+          change(vm,'        val v = bleManager.protocolVariant.value\n        val factor = multiplier','''        val v = bleManager.protocolVariant.value
+                  val factor = multiplier''') if False else None
+          change(vm,'        send(ELKBledomProtocol.setColor(((rgb shr 16 and 255)*factor).toInt(), ((rgb shr 8 and 255)*factor).toInt(), ((rgb and 255)*factor).toInt(),v))','''        val target=(((rgb shr 16 and 255)*factor).toInt() shl 16) or (((rgb shr 8 and 255)*factor).toInt() shl 8) or ((rgb and 255)*factor).toInt()
+                  val from=universeFilter ?: artemisLastRgb ?: target
+                  val alpha=(1f-0.72f*_ui.value.artemisSmooth).coerceIn(0.28f,1f)
+                  val filtered=if(_ui.value.artemisExtra=="Notificación") target else artemisMix(from,target,alpha)
+                  universeFilter=filtered
+                  send(ELKBledomProtocol.setColor(filtered shr 16 and 255,filtered shr 8 and 255,filtered and 255,v))''')
+          # Don't let an old asynchronous stop overwrite newly started modes; static apply already checks state.
+          # Persist favorites locally and add optional do-not-disturb behavior for notifications.
+          change(vm,'    fun artemisEnableNotices(on: Boolean)', '''    fun universeFavorites(): Set<String> = prefs.getStringSet("universeFavorites",emptySet())?.toSet() ?: emptySet()
+              fun universeFavorite(name:String,on:Boolean) {
+                  val set=universeFavorites().toMutableSet(); if(on) set.add(name) else set.remove(name)
+                  prefs.edit().putStringSet("universeFavorites",set).apply()
+              }
+              fun universeDnd() = prefs.getBoolean("universeDnd",true)
+              fun universeDnd(on:Boolean) { prefs.edit().putBoolean("universeDnd",on).apply() }
+              fun artemisEnableNotices(on: Boolean)''')
+          change(vm,'        val s=_ui.value; val now=android.os.SystemClock.elapsedRealtime()\n        if (!s.artemisNotifications','''        val manager=getApplication<Application>().getSystemService(android.app.NotificationManager::class.java)
+                  if(universeDnd() && manager!=null && manager.currentInterruptionFilter !in listOf(android.app.NotificationManager.INTERRUPTION_FILTER_ALL,android.app.NotificationManager.INTERRUPTION_FILTER_UNKNOWN)) return
+                  val s=_ui.value; val now=android.os.SystemClock.elapsedRealtime()
+                  if (!s.artemisNotifications''')
+          # Replace main scroll/chip section with real pages, one scroll per page, retaining stable controls.
+          change(ui,'    var section by remember { mutableStateOf(0) }','''    val universePager = androidx.compose.foundation.pager.rememberPagerState(pageCount = { 5 })
+              val universeScope = androidx.compose.runtime.rememberCoroutineScope()''')
+          change(ui,'import androidx.compose.foundation.BorderStroke','''import androidx.compose.foundation.BorderStroke
+          import androidx.compose.foundation.pager.HorizontalPager
+          import androidx.compose.foundation.pager.rememberPagerState
+          import kotlinx.coroutines.launch''')
+          s=ui.read_text(); start=s.index('        Column(',s.index('    ) { innerPadding ->')); end=s.index('    // ── Colour picker bottom sheet',start)
+          assert 'ConnectionCard(ui, vm)' in s[start:end] and 'ArtemisStudio(ui, vm)' in s[start:end]
+          body='''        Column(Modifier.fillMaxSize().padding(innerPadding)) {
+                      if (ui.connectionState != ConnectionState.CONNECTED) {
+                          Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(16.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                              UniverseHeader(0)
+                              ConnectionCard(ui,vm)
+                              Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                                  Text("Reconexión automática",Modifier.weight(1f)); Switch(ui.autoReconnect,vm::setAutoReconnect)
+                              }
+                          }
+                      } else {
+                          if(ui.artemisExtra.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(horizontal=16.dp),verticalAlignment=Alignment.CenterVertically) {
+                              Text(ui.artemisExtra + if(ui.artemisSleepRemaining>0) " · ${ui.artemisSleepRemaining/60}:${(ui.artemisSleepRemaining%60).toString().padStart(2,'0')}" else "",Modifier.weight(1f))
+                              FilledTonalButton(vm::artemisStop) { Text("Detener") }
+                          }
+                          HorizontalPager(state=universePager,modifier=Modifier.weight(1f).fillMaxWidth(),verticalAlignment=Alignment.Top) { section ->
+                              Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal=16.dp,vertical=10.dp),verticalArrangement=Arrangement.spacedBy(14.dp)) {
+                                  UniverseHeader(section)
+                                  when(section) {
+                                      0 -> {
+                                          ConnectionCard(ui,vm)
+                                          Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) { Text("Reconexión automática",Modifier.weight(1f)); Switch(ui.autoReconnect,vm::setAutoReconnect) }
+                                          BrightnessCard(ui.brightness,vm::setBrightness)
+                                          ArtemisSmoothControl(ui,vm)
+                                          if(!ui.isMusicSync && !ui.isScreenSync) {
+                                              ColorPreviewCard(ui.hue,ui.saturation,ui.colorValue,{showColorSheet=true})
+                                              ArtemisScenes(ui,vm)
+                                          }
+                                          UniverseStatus(ui)
+                                      }
+                                      1 -> { MusicSyncCard(ui,vm); ArtemisMusicExtras(ui,vm) }
+                                      2 -> {
+                                          UniverseEffects(ui,vm)
+                                          if(!ui.isMusicSync && !ui.isScreenSync) SectionCard {
+                                              Text("Efectos originales")
+                                              PatternSelector(selectedPattern=ui.selectedPattern,patternSpeedMs=ui.patternSpeedMs,onPatternSelected=vm::selectPattern,onSpeedChanged=vm::setPatternSpeedMs,modifier=Modifier.fillMaxWidth())
+                                          }
+                                      }
+                                      3 -> { ScreenSyncCard(ui,vm); AmbilightCard(ui.isAmbilightSmooth,vm::setAmbilightSmooth); ArtemisScreenExtras(ui,vm); ArtemisCameraPanel(ui,vm) }
+                                      4 -> ArtemisStudio(ui,vm)
+                                  }
+                                  Spacer(Modifier.height(16.dp))
+                              }
+                          }
+                      }
+                      UniverseNavigation(universePager.currentPage,ui.connectionState==ConnectionState.CONNECTED) { i -> universeScope.launch { universePager.animateScrollToPage(i) } }
+                  }
+              }
+
+          '''
+          ui.write_text(s[:start]+body+s[end:])
+          # Move camera and duplicate old atmosphere UI out of Studio, keep all original presets in new library.
+          change(studio,'@Composable private fun ArtemisCameraPanel','@Composable fun ArtemisCameraPanel')
+          change(studio,'    ArtemisCameraPanel(ui,vm)\n','')
+          s=studio.read_text(); a=s.index('    ArtemisPanel("Escenas animadas")'); b=s.index('    var name by remember',a); studio.write_text(s[:a]+s[b:])
+          change(studio,'        ArtemisSwitch("Pulsos de notificaciones",ui.artemisNotifications,vm::artemisEnableNotices)','''        ArtemisSwitch("Pulsos de notificaciones",ui.artemisNotifications,vm::artemisEnableNotices)
+                  var dnd by remember { mutableStateOf(vm.universeDnd()) }
+                  ArtemisSwitch("Respetar No molestar",dnd) { dnd=it; vm.universeDnd(it) }''')
+          # Backup/import Studio configuration through plain text, no new storage permissions.
+          change(studio,'        Text("Duración por color:', '''        var transfer by remember { mutableStateOf("") }
+                  Row(horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                      FilledTonalButton({transfer=colors.joinToString(",")+";"+seconds+";"+transition}) { Text("Exportar") }
+                      FilledTonalButton({
+                          val parts=transfer.split(";"); val p=parts.firstOrNull()?.split(",") ?: emptyList()
+                          val sec=parts.getOrNull(1)?.toFloatOrNull(); val mode=parts.getOrNull(2)
+                          if(p.size==3 && p.all { parseHex(it)!=null } && sec!=null && sec.isFinite() && sec in 0.8f..20f && mode in listOf("Suave","Pulso","Directa")) { colors=p; seconds=sec; transition=mode!! }
+                          else Toast.makeText(ctx,"Formato de animación inválido",Toast.LENGTH_SHORT).show()
+                      }) { Text("Importar") }
+                  }
+                  OutlinedTextField(transfer,{transfer=it.take(200)},label={Text("Código de escena · copia o pega")},modifier=Modifier.fillMaxWidth())
+                  Text("Duración por color:''')
+          # Optional local album artwork palette and a simple Director automation.
+          change(vm,'    val artemisSmooth: Float = 0.65f,','''    val artemisSmooth: Float = 0.65f,
+              val universeAura: Boolean = false,
+              val universePalette: List<Int> = emptyList(),''')
+          change(vm,'    private var universeFilter: Int? = null','''    private var universeFilter: Int? = null
+              private var universeAuraJob: Job? = null
+              private var universeDirectorJob: Job? = null''')
+          change(vm,'    fun universeFavorites(): Set<String>', '''    fun universeSetAura(on:Boolean) {
+                  universeAuraJob?.cancel(); universeAuraJob=null
+                  _ui.update { it.copy(universeAura=on,universePalette=emptyList()) }
+                  if(!on) return
+                  val app=getApplication<Application>()
+                  val manager=app.getSystemService(android.media.session.MediaSessionManager::class.java)
+                  val listener=android.content.ComponentName(app,com.example.elkbledom.ArtemisNoticeListener::class.java)
+                  universeAuraJob=viewModelScope.launch {
+                      var lastKey:String?=null
+                      while(_ui.value.universeAura) {
+                          if(!_ui.value.isMusicSync || !artemisReady()) { lastKey=null; delay(2000L); continue }
+                          val result=runCatching {
+                              val sessions=checkNotNull(manager).getActiveSessions(listener)
+                              val controller=sessions.firstOrNull { it.playbackState?.state==android.media.session.PlaybackState.STATE_PLAYING }
+                              val md=controller?.metadata
+                              val key=controller?.packageName.orEmpty()+"/"+md?.getString(android.media.MediaMetadata.METADATA_KEY_MEDIA_ID).orEmpty()+"/"+md?.getString(android.media.MediaMetadata.METADATA_KEY_TITLE).orEmpty()
+                              val bmp=md?.getBitmap(android.media.MediaMetadata.METADATA_KEY_ALBUM_ART) ?: md?.getBitmap(android.media.MediaMetadata.METADATA_KEY_ART)
+                              if(bmp==null) { lastKey=null; _ui.update { it.copy(universePalette=emptyList()) } }
+                              else if(key!=lastKey || _ui.value.universePalette.isEmpty()) {
+                                  val colors=UniversePalette.extract(bmp)
+                                  _ui.update { it.copy(universePalette=colors) }; lastKey=key
+                              }
+                          }
+                          if(result.isFailure) { _ui.update { it.copy(universeAura=false,universePalette=emptyList()) }; break }
+                          delay(2500L)
+                      }
+                  }
+              }
+              fun universeDirectorHour()=prefs.getInt("directorHour",23).coerceIn(0,23)
+              fun universeDirectorBrightness()=prefs.getInt("directorBrightness",15).coerceIn(1,100)
+              fun universeDirector(enabled:Boolean,hour:Int,brightness:Int) {
+                  universeDirectorJob?.cancel(); universeDirectorJob=null
+                  prefs.edit().putInt("directorHour",hour.coerceIn(0,23)).putInt("directorBrightness",brightness.coerceIn(1,100)).apply()
+                  if(!enabled) return
+                  universeDirectorJob=viewModelScope.launch {
+                      var lastDay=-1
+                      while(true) {
+                          val cal=java.util.Calendar.getInstance(); val day=cal.get(java.util.Calendar.DAY_OF_YEAR)
+                          if(cal.get(java.util.Calendar.HOUR_OF_DAY)==hour && day!=lastDay && artemisReady()) {
+                              lastDay=day; setBrightness(brightness.coerceIn(1,100))
+                          }
+                          delay(15000L)
+                      }
+                  }
+              }
+              fun universeDirectorActive()=universeDirectorJob?.isActive==true
+              fun universeFavorites(): Set<String>''')
+          # Do not resume artwork monitoring or schedules after an explicit disconnect.
+          change(vm,'    fun disconnect() {\n        universeRestore=false','''    fun disconnect() {
+                  universeSetAura(false)
+                  universeDirector(false,universeDirectorHour(),universeDirectorBrightness())
+                  universeRestore=false''')
+          # Palette modulation integrates before the existing smoothing and safe transmission.
+          for ch,shift in [('r',16),('g',8),('b',0)]:
+              a=f'val t{ch} = if (liveIdle) hsvToRgb(s.hue,s.saturation,s.colorValue*0.45f).'+{'r':'first','g':'second','b':'third'}[ch]+f'.toFloat() else (b{ch} + m{ch} + h{ch}).coerceIn(0, 255).toFloat()'
+              if ch=='r':
+                  b='''val aura=s.universePalette.takeIf { s.universeAura && it.isNotEmpty() && !liveIdle }
+                                  val auraRgb=aura?.let { palette -> palette[(if(bass>=mid && bass>=high) 0 else if(mid>=high) 1 else 2)%palette.size] }
+                                  val auraGain=maxOf(bass,mid,high).coerceIn(0f,1f)
+                                  '''+a.replace('else (br','else if(auraRgb!=null) (auraRgb shr 16 and 255)*auraGain else (br')
+              else:
+                  b=a.replace(f'else (b{ch}',f'else if(auraRgb!=null) (auraRgb shr {shift} and 255)*auraGain else (b{ch}')
+              change(vm,a,b)
+          # New controls are in Music and Studio; DND rule stays in notification panel.
+          change(studio,'    ArtemisPanel("Artemis Live · Motor musical") {','''    UniverseAura(ui,vm)
+              ArtemisPanel("Artemis Live · Motor musical") {''')
+          change(studio,'    ArtemisPanel("Notificaciones luminosas") {','''    UniverseDirector(vm)
+              ArtemisPanel("Notificaciones luminosas") {''')
+
+          (base/'ui/UniverseUI.kt').write_text('package com.example.elkbledom.ui\n\nimport androidx.compose.foundation.Canvas\nimport androidx.compose.foundation.background\nimport androidx.compose.foundation.layout.*\nimport androidx.compose.foundation.horizontalScroll\nimport androidx.compose.foundation.rememberScrollState\nimport androidx.compose.foundation.shape.RoundedCornerShape\nimport androidx.compose.material3.*\nimport androidx.compose.runtime.*\nimport androidx.compose.ui.Modifier\nimport androidx.compose.ui.Alignment\nimport androidx.compose.ui.geometry.Offset\nimport androidx.compose.ui.graphics.Color\nimport androidx.compose.ui.graphics.Brush\nimport androidx.compose.ui.text.font.FontWeight\nimport androidx.compose.ui.unit.dp\nimport androidx.compose.ui.unit.sp\nimport androidx.compose.ui.platform.LocalContext\nimport com.example.elkbledom.ble.ConnectionState\nimport kotlin.math.*\n\nprivate val names=listOf("Inicio","Música","Efectos","Ambient","Studio")\nprivate val symbols=listOf("☾","♫","✦","◎","✧")\nprivate val subtitles=listOf("Tu habitación. Tu universo.","El ritmo de las estrellas","Explora nuevas atmósferas","La luz de tu pantalla","Laboratorio de luz")\nprivate val accents=listOf(0xFFB794FF,0xFFDB9CFF,0xFFA78BFA,0xFF9AA6FF,0xFFC5A4FF).map { Color(it) }\n@Composable fun UniverseHeader(page:Int) {\n    val color=accents[page]\n    Box(Modifier.fillMaxWidth().height(132.dp).background(Brush.verticalGradient(listOf(Color(0xFF140A24),Color.Black)),RoundedCornerShape(20.dp))) {\n        Canvas(Modifier.fillMaxSize()) {\n            for(i in 0..52) {\n                val x=((i*73+page*19)%307)/307f*size.width\n                val y=((i*43+17)%149)/149f*size.height\n                drawCircle(color.copy(alpha=0.17f+(i%4)*0.10f),if(i%9==0) 2.4f else 1.1f,Offset(x,y))\n            }\n            val center=Offset(size.width*0.83f,size.height*0.53f)\n            drawCircle(color.copy(alpha=.10f),size.height*.31f,center)\n            drawCircle(color.copy(alpha=.23f),size.height*.27f,center,style=androidx.compose.ui.graphics.drawscope.Stroke(1.6f))\n        }\n        Column(Modifier.align(Alignment.CenterStart).padding(18.dp)) {\n            Text("ARTEMIS / 0${page+1}",color=color,style=MaterialTheme.typography.labelSmall)\n            Text(names[page],fontSize=29.sp,fontWeight=FontWeight.Bold,color=Color.White)\n            Text(subtitles[page],color=color.copy(alpha=.85f),style=MaterialTheme.typography.bodySmall)\n        }\n        Text(symbols[page],Modifier.align(Alignment.CenterEnd).padding(end=24.dp),color=color,fontSize=44.sp)\n    }\n}\n@Composable fun UniverseNavigation(page:Int,enabled:Boolean,onPage:(Int)->Unit) {\n    NavigationBar(containerColor=Color(0xFF0C0713)) {\n        names.forEachIndexed { i,name -> NavigationBarItem(selected=page==i,onClick={onPage(i)},enabled=enabled,icon={Text(symbols[i],fontSize=22.sp)},label={Text(name,fontSize=10.sp,maxLines=1)},alwaysShowLabel=true) }\n    }\n}\nprivate data class UniverseEffect(val name:String,val group:String,val colors:List<Int>,val seconds:Float,val transition:String="Suave")\nprivate fun e(name:String,group:String,seconds:Float,vararg colors:Int)=UniverseEffect(name,group,colors.toList(),seconds)\nprivate fun p(name:String,group:String,seconds:Float,vararg colors:Int)=UniverseEffect(name,group,colors.toList(),seconds,"Pulso")\nprivate val universeEffects=listOf(\n    e("Nebulosa","Espacio",5f,0x6328CE,0xE032A8,0x173EC9), e("Aurora","Espacio",5f,0x1264C0,0x079A58,0x7625B0),\n    p("Eclipse","Espacio",6f,0x5227A0,0xA548DF), p("Supernova","Espacio",3.5f,0xA027E0,0x97C9FF,0xF9A4FF),\n    e("Deep Space","Espacio",12f,0x080C2E,0x210A49,0x151B48), p("Black Hole","Espacio",7f,0x3D126B,0x14092F),\n    e("Andrómeda","Espacio",7f,0x9F37A8,0x3438B0,0xD35076), e("Luna violeta","Espacio",9f,0x311059,0x794DB0,0xB19BE4),\n    e("Saturno","Espacio",8f,0xAC702C,0xAF425D,0x4C215E), e("Estrella polar","Espacio",6f,0x123D82,0x467FBE,0xBCD6FF),\n    p("Quásar","Espacio",4f,0x6319E8,0x1575E0), e("Vía Láctea","Espacio",8f,0x27155E,0x6744AE,0xD889D6,0x285F9A),\n    p("Tormenta","Naturaleza",2.8f,0x080D40,0x253D98,0x624AC0), e("Chimenea","Naturaleza",1.7f,0x6B1000,0xEE4200,0xFF8A15),\n    e("Océano","Naturaleza",4f,0x041D75,0x007F9C,0x0DBBB0), e("Amanecer","Naturaleza",16f,0x36101C,0xF76E36,0xFFD08C),\n    e("Atardecer","Naturaleza",8f,0xD64E26,0xA82560,0x31206C), e("Bosque","Naturaleza",6f,0x0D3C24,0x247E3B,0x668C27),\n    e("Lluvia","Naturaleza",5f,0x1A3458,0x356B82,0x576B9A), e("Cascada","Naturaleza",4f,0x113E82,0x16B7B0,0x7CC8C8),\n    e("Lavanda","Chill",10f,0x38165A,0x744999,0xB077C3), e("Cinema","Chill",10f,0x160E36,0x1D2445,0x28203B),\n    p("Respiración","Chill",8f,0x9B64D8,0x6346A0), e("Lo-fi","Chill",7f,0x803A65,0xB16D53,0x635D9F),\n    e("Meditación","Chill",12f,0x122F52,0x2C6A66,0x504478), e("Medianoche","Chill",12f,0x100A25,0x261047,0x111C46),\n    e("Vela","Chill",3f,0x7A2C09,0xB35916,0xC88330), e("Sueño azul","Chill",10f,0x101950,0x293D88,0x414A9C),\n    e("Synthwave","Neón",3f,0x9D0B95,0xEF176C,0x1168DF), e("Cyberpunk","Neón",3f,0xD020D0,0x184EFF,0x00BDCA),\n    e("Rainbow","Neón",3f,0xFF2020,0xFFAA00,0x38D000,0x00CCFF,0x2233FF,0xBA22FF), p("Neon pulse","Neón",2.5f,0xE331FF,0x00C0DD),\n    e("Miami","Neón",4f,0xFF4B8D,0x31CCC6,0x6E4BF2), e("Electric","Neón",3f,0x0949FC,0x1DDFC0,0xAE24FF),\n    e("Arcade","Neón",2.5f,0xEA276E,0x533BEA,0x00B7B0), e("Candy","Neón",4f,0xEF689D,0xA474EA,0x65BFDB)\n)\n@Composable fun UniverseEffects(ui:UiState,vm:MainViewModel) {\n    var category by remember { mutableStateOf("Todos") }\n    var favorites by remember { mutableStateOf(vm.universeFavorites()) }\n    var speed by remember { mutableStateOf(1f) }\n    var style by remember { mutableStateOf("Original") }\n    var chosen by remember { mutableStateOf<String?>(null) }\n    val available=ui.connectionState==ConnectionState.CONNECTED && ui.isPoweredOn\n    val effects=universeEffects.filter { category=="Todos" || it.group==category || (category=="Favoritos" && it.name in favorites) }\n    Text("36 atmósferas · una tira, un color a la vez",style=MaterialTheme.typography.titleMedium)\n    Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {\n        listOf("Todos","Espacio","Naturaleza","Chill","Neón","Favoritos").forEach { g -> FilterChip(category==g,{category=g},{Text(g)}) }\n    }\n    Text("Velocidad al iniciar: ${"%.1f".format(speed)}×")\n    Slider(speed,{speed=it},valueRange=.5f..1.5f)\n    Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {\n        listOf("Original","Suave","Pulso").forEach { t -> FilterChip(style==t,{style=t},{Text(t)}) }\n    }\n    Text("Selecciona un efecto para reproducirlo. Cambiar la velocidad se aplica al volver a seleccionarlo.",style=MaterialTheme.typography.bodySmall)\n    effects.forEach { fx ->\n        Card(Modifier.fillMaxWidth()) {\n            Column(Modifier.padding(12.dp)) {\n                Row(verticalAlignment=Alignment.CenterVertically) {\n                    Text(fx.name,Modifier.weight(1f),fontWeight=FontWeight.Medium)\n                    TextButton({val on=fx.name !in favorites; vm.universeFavorite(fx.name,on); favorites=vm.universeFavorites()}) { Text(if(fx.name in favorites) "★" else "☆") }\n                    FilledTonalButton({chosen=fx.name; vm.artemisAnimation(fx.name,fx.colors,(fx.seconds/speed).coerceIn(1.5f,20f),if(style=="Original")fx.transition else style)},enabled=available) {Text(if(ui.artemisExtra==fx.name) "Activo" else "Iniciar")}\n                }\n                Row(Modifier.fillMaxWidth().height(12.dp),horizontalArrangement=Arrangement.spacedBy(3.dp)) { fx.colors.forEach { c -> Box(Modifier.weight(1f).fillMaxHeight().background(Color(c or 0xFF000000.toInt()),RoundedCornerShape(4.dp))) } }\n            }\n        }\n    }\n    if(effects.isEmpty()) Text("Marca una estrella para guardar tus favoritos.")\n}\n@Composable fun UniverseStatus(ui:UiState) {\n    val ctx=LocalContext.current\n    Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {\n        Text("Artemis Health · Sesión",style=MaterialTheme.typography.titleMedium)\n        Text("Bluetooth: ${ui.connectionState.name} · Luz: ${if(ui.isPoweredOn) "encendida" else "apagada"}")\n        Text("Modo: ${if(ui.isMusicSync) "Música" else if(ui.isScreenSync) "Ambilight" else ui.artemisExtra.ifBlank { ui.selectedPattern.name }}")\n        Text("El servicio debe aparecer en las notificaciones. Los efectos activos mantienen la CPU despierta; consumen más batería. Android puede detener la captura de pantalla al bloquear el teléfono.",style=MaterialTheme.typography.bodySmall)\n        FilledTonalButton({runCatching { ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,android.net.Uri.parse("package:"+ctx.packageName))) }}) { Text("Ajustes de batería de la app") }\n    } }\n}\n\n@Composable fun UniverseAura(ui:UiState,vm:MainViewModel) {\n    val ctx=LocalContext.current\n    Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {\n        Text("Artemis Aura · Portada musical",style=MaterialTheme.typography.titleMedium)\n        Row(verticalAlignment=Alignment.CenterVertically) { Text("Paleta de la canción",Modifier.weight(1f)); Switch(ui.universeAura,vm::universeSetAura) }\n        Text("Usa la portada de una sesión multimedia activa para colorear la reacción al audio. No funciona con todos los reproductores. Requiere acceso a notificaciones y sincronización musical activa.",style=MaterialTheme.typography.bodySmall)\n        FilledTonalButton({runCatching { ctx.startActivity(android.content.Intent(android.provider.Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }}) { Text("Autorizar acceso") }\n        if(ui.universePalette.isNotEmpty()) Row(Modifier.fillMaxWidth().height(20.dp),horizontalArrangement=Arrangement.spacedBy(5.dp)) {\n            ui.universePalette.forEach { c -> Box(Modifier.weight(1f).fillMaxHeight().background(Color(c or 0xFF000000.toInt()),RoundedCornerShape(6.dp))) }\n        } else Text("Sin portada disponible · se conserva el motor musical original",style=MaterialTheme.typography.bodySmall)\n    } }\n}\n@Composable fun UniverseDirector(vm:MainViewModel) {\n    var hour by remember { mutableStateOf(vm.universeDirectorHour().toFloat()) }\n    var brightness by remember { mutableStateOf(vm.universeDirectorBrightness().toFloat()) }\n    var active by remember { mutableStateOf(vm.universeDirectorActive()) }\n    Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {\n        Text("Artemis Director · Rutina nocturna",style=MaterialTheme.typography.titleMedium)\n        Text("A las ${hour.toInt().toString().padStart(2,\'0\')}:00 · brillo ${brightness.toInt()}%")\n        Slider(hour,{hour=it},valueRange=0f..23f,steps=22,enabled=!active)\n        Slider(brightness,{brightness=it},valueRange=1f..100f,enabled=!active)\n        Button({active=!active; vm.universeDirector(active,hour.toInt(),brightness.toInt())}) { Text(if(active) "Desactivar rutina" else "Activar rutina") }\n        Text("Solo funciona durante la sesión activa. No despierta al teléfono a una hora exacta; al cerrar el proceso o desconectar se cancela.",style=MaterialTheme.typography.bodySmall)\n    } }\n}\n')
+          (base/'ui/UniversePalette.kt').write_text('package com.example.elkbledom.ui\n\nimport android.graphics.Bitmap\n\ninternal object UniversePalette {\n    fun extract(bitmap:Bitmap):List<Int> {\n        if(bitmap.isRecycled || bitmap.width<1 || bitmap.height<1) return emptyList()\n        // Hardware bitmaps are not CPU-readable; a software copy is temporary and local.\n        val source=if(bitmap.config==Bitmap.Config.HARDWARE) bitmap.copy(Bitmap.Config.ARGB_8888,false) ?: return emptyList() else bitmap\n        try {\n            val bins=mutableMapOf<Int,Int>()\n            for(y in 0..15) for(x in 0..15) {\n                val c=source.getPixel((source.width-1)*x/15,(source.height-1)*y/15)\n                if((c ushr 24) < 128) continue\n                val r=c shr 16 and 255; val g=c shr 8 and 255; val b=c and 255\n                if(maxOf(r,g,b)<36 || maxOf(r,g,b)-minOf(r,g,b)<24) continue\n                val key=((r/32*32+15) shl 16) or ((g/32*32+15) shl 8) or (b/32*32+15)\n                bins[key]=(bins[key] ?: 0)+1\n            }\n            return bins.entries.sortedByDescending { it.value }.take(3).map { it.key }\n        } finally { if(source!==bitmap) source.recycle() }\n    }\n}\n')
+
+          assert all(hashlib.sha256(p.read_bytes()).hexdigest()==h for p,h in protected.items())
+          assert 'now - lastBjWrite < 100L' in vm.read_text()
+          ET.parse(manifest)
+          print('Universe 4.0: navigation, 36 effects, background, Aura, Director and BLE checks applied')
+          PY
+      - name: Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Android SDK
+        uses: android-actions/setup-android@v4
+      - name: Instalar SDK y compilador
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Compilar APK de prueba
+        run: gradle --no-daemon assembleDebug
+      - name: Preparar APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk ArtemisStation-4.0-preview.apk
+      - name: Descargar resultado
+        uses: actions/upload-artifact@v4
+        with:
+          name: ArtemisStation-4.0
+          path: ArtemisStation-4.0-preview.apk
+          if-no-files-found: error
