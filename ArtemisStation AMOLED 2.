@@ -1,4 +1,4 @@
-name: ArtemisStation AMOLED 2.1
+name: ArtemisStation AMOLED 2.1.1
 on:
   workflow_dispatch:
 permissions:
@@ -464,7 +464,25 @@ jobs:
           protected = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (base/'ble/BleManager.kt', base/'ble/ELKBledomProtocol.kt')}
           send_before = vm.read_text().split('    private var lastBjWrite = -1000L',1)[1].split('    override fun onCleared()',1)[0]
           def change(p,a,b):
-              s=p.read_text(); assert s.count(a)==1, f'Anchor {p}: {a[:100]} ({s.count(a)})'; p.write_text(s.replace(a,b,1))
+              import re
+              s = p.read_text()
+              n = s.count(a)
+              if n == 1:
+                  p.write_text(s.replace(a,b,1))
+                  return
+              if n == 0 and '\n' in a:
+                  # Kotlin may have blank lines or trailing whitespace between statements.
+                  # Preserve the exact sequence of nonempty lines and require one match.
+                  lines = [line.rstrip() for line in a.splitlines() if line.strip()]
+                  pattern = r'[ \t]*\n(?:[ \t]*\n)*'.join(re.escape(line) for line in lines)
+                  matches = list(re.finditer(pattern, s))
+                  if len(matches) == 1:
+                      m = matches[0]
+                      p.write_text(s[:m.start()] + b + s[m.end():])
+                      print(f'Anchor flexible aplicado: {p.name}: {lines[-1].strip()}')
+                      return
+                  n = len(matches)
+              raise AssertionError(f'Anchor {p}: {a[:100]} ({n})')
           # A projection is single-use for screen capture on Android 14+.
           change(vm,'    private var mediaProjection: MediaProjection? = null','''    private var mediaProjection: MediaProjection? = null
               private var projectionCallback: MediaProjection.Callback? = null
@@ -640,7 +658,7 @@ jobs:
           # Keep existing app installed; GitHub debug builds may use a different signing key.
           gradle=Path('app/build.gradle.kts')
           change(gradle, 'applicationId = "com.example.elkbledom.artemisstation"', 'applicationId = "com.example.elkbledom.artemisstation.ambilight"')
-          change(gradle, 'versionName = "2.0-artemis-preview"', 'versionName = "2.1-ambilight-preview"')
+          change(gradle, 'versionName = "2.0-artemis-preview"', 'versionName = "2.1.1-ambilight-preview"')
           change(gradle, 'versionCode = 2', 'versionCode = 3')
           assert all(hashlib.sha256(p.read_bytes()).hexdigest()==h for p,h in protected.items())
           assert vm.read_text().split('    private var lastBjWrite = -1000L',1)[1].split('    override fun onCleared()',1)[0] == send_before
@@ -662,10 +680,10 @@ jobs:
       - name: Compilar APK de prueba
         run: gradle --no-daemon assembleDebug
       - name: Preparar APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk ArtemisStation-2.1-preview.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk ArtemisStation-2.1.1-preview.apk
       - name: Descargar resultado
         uses: actions/upload-artifact@v4
         with:
-          name: ArtemisStation-2.1
-          path: ArtemisStation-2.1-preview.apk
+          name: ArtemisStation-2.1.1
+          path: ArtemisStation-2.1.1-preview.apk
           if-no-files-found: error
