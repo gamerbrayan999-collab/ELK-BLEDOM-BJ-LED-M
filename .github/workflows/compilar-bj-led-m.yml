@@ -1,0 +1,105 @@
+name: ELK-BLEDOM BJ_LED_M experimental
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar proyecto original v4.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: muntahics/ELK-BLEDOM
+          ref: v4.0.0
+          persist-credentials: false
+      - name: Aplicar adaptacion BJ_LED_M
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          base = Path('app/src/main/java/com/example/elkbledom')
+          def change(path, old, new):
+              text = path.read_text()
+              assert text.count(old) == 1, f'No coincide el codigo original: {path}: {old[:70]}'
+              path.write_text(text.replace(old, new, 1))
+          protocol = base / 'ble/ELKBledomProtocol.kt'
+          # BJ_LED_M: RGB + intensidad. No enviar tramas de potencia de 5 bytes.
+          change(protocol, 'byteArrayOf(0x69, 0x96.toByte(), 0x05, 0x02, r.toByte(), g.toByte(), b.toByte())', 'byteArrayOf(0x69, 0x96.toByte(), 0x05, 0x02, r.coerceIn(0,255).toByte(), g.coerceIn(0,255).toByte(), b.coerceIn(0,255).toByte(), (if (r == 0 && g == 0 && b == 0) 0 else 255).toByte())')
+          change(protocol, 'byteArrayOf(0x69, 0x96.toByte(), 0x02, 0x01, 0x01)', 'setColor(64, 64, 64, variant)')
+          change(protocol, 'byteArrayOf(0x69, 0x96.toByte(), 0x02, 0x01, 0x00)', 'setColor(0, 0, 0, variant)')
+          ble = base / 'ble/BleManager.kt'
+          # Only choose writable characteristics for BJ devices. Never guess an unrelated UUID.
+          change(ble, '        // Try BJ_LED\n', '''        if ("BJ_LED" in (gatt.device.name?.uppercase(Locale.ROOT) ?: "")) {
+                      _protocolVariant.value = ProtocolVariant.BJ_LED
+                      val candidates = gatt.services.flatMap { it.characteristics }
+                      val uuids = listOf(ELKBledomProtocol.BJ_WRITE_CHAR_UUID,
+                          java.util.UUID.fromString("0000ee02-0000-1000-8000-00805f9b34fb"))
+                      return uuids.firstNotNullOfOrNull { uuid ->
+                          candidates.firstOrNull { it.uuid == uuid &&
+                              (it.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or
+                                  BluetoothGattCharacteristic.PROPERTY_WRITE)) != 0 }
+                      }
+                  }
+                  // Try BJ_LED
+          ''')
+          change(ble, '        try {\n            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {', '''        val writeMode = if (char.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE != 0)
+                      BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+                  else BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                  try {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {''')
+          change(ble, 'char, data, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE', 'char, data, writeMode')
+          change(ble, 'char.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE', 'char.writeType = writeMode')
+          vm = base / 'ui/MainViewModel.kt'
+          # Do not send anything just by connecting to BJ_LED; user initiates first test.
+          change(vm, 'if (state == ConnectionState.CONNECTED) {\n                    if (_ui.value.selectedPattern', 'if (state == ConnectionState.CONNECTED && bleManager.protocolVariant.value != ProtocolVariant.BJ_LED) {\n                    if (_ui.value.selectedPattern')
+          # Restore current static colour on power-on; stop streams on power-off.
+          change(vm, '        send(if (on) ELKBledomProtocol.powerOn(variant) else ELKBledomProtocol.powerOff(variant))', '''        if (variant == ProtocolVariant.BJ_LED) {
+                      stopPatternLoop()
+                      stopMusicSync()
+                      stopScreenSync()
+                      _ui.update { it.copy(isMusicSync = false, isScreenSync = false, selectedPattern = LedPattern.SOLID) }
+                      if (on) applyCurrentColor() else send(ELKBledomProtocol.powerOff(variant))
+                  } else {
+                      send(if (on) ELKBledomProtocol.powerOn(variant) else ELKBledomProtocol.powerOff(variant))
+                  }''')
+          change(vm, '    private fun send(cmd: ByteArray) = bleManager.sendCommand(cmd)', '''    private var lastBjWrite = -1000L
+              private fun send(cmd: ByteArray) {
+                  if (bleManager.protocolVariant.value == ProtocolVariant.BJ_LED) {
+                      val black = cmd.size == 8 && cmd.sliceArray(4..7).all { it == 0.toByte() }
+                      if (!_ui.value.isPoweredOn && !black) return
+                      val now = android.os.SystemClock.elapsedRealtime()
+                      if (!black && now - lastBjWrite < 100L) return
+                      lastBjWrite = now
+                  }
+                  bleManager.sendCommand(cmd)
+              }''')
+          gradle = Path('app/build.gradle.kts')
+          change(gradle, 'applicationId = "com.example.elkbledom"', 'applicationId = "com.example.elkbledom.bjledm"')
+          change(gradle, 'versionName = "1.0"', 'versionName = "4.0.0-bjledm-test1"')
+          print('Parche aplicado. La compatibilidad fisica aun no se ha verificado.')
+          PY
+      - name: Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Instalar SDK y compilador
+        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Compilar APK de prueba
+        run: gradle --no-daemon assembleDebug
+      - name: Preparar APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk ELK-BLEDOM-BJ-LED-M-test1.apk
+      - name: Descargar resultado
+        uses: actions/upload-artifact@v4
+        with:
+          name: ELK-BLEDOM-BJ-LED-M
+          path: ELK-BLEDOM-BJ-LED-M-test1.apk
+          if-no-files-found: error
+
