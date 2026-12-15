@@ -1,4 +1,4 @@
-name: ArtemisStation AMOLED 2.0
+name: ArtemisStation AMOLED 2.1
 on:
   workflow_dispatch:
 permissions:
@@ -451,6 +451,201 @@ jobs:
           assert vm.read_text().split('    private var lastBjWrite = -1000L',1)[1].split('    override fun onCleared()',1)[0] == original_send
           print('ArtemisStation: personalizacion aplicada; archivos BLE y send() intactos.')
           PY
+      - name: Corregir Ambilight y captura Android 14+
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          base = Path('app/src/main/java/com/example/elkbledom')
+          vm = base / 'ui/MainViewModel.kt'
+          act = base / 'MainActivity.kt'
+          sc = base / 'screen/ScreenAnalyzer.kt'
+          protected = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in (base/'ble/BleManager.kt', base/'ble/ELKBledomProtocol.kt')}
+          send_before = vm.read_text().split('    private var lastBjWrite = -1000L',1)[1].split('    override fun onCleared()',1)[0]
+          def change(p,a,b):
+              s=p.read_text(); assert s.count(a)==1, f'Anchor {p}: {a[:100]} ({s.count(a)})'; p.write_text(s.replace(a,b,1))
+          # A projection is single-use for screen capture on Android 14+.
+          change(vm,'    private var mediaProjection: MediaProjection? = null','''    private var mediaProjection: MediaProjection? = null
+              private var projectionCallback: MediaProjection.Callback? = null
+              private var projectionPending = false
+          
+              private fun clearProjection() {
+                  val old = mediaProjection
+                  val cb = projectionCallback
+                  mediaProjection = null
+                  projectionCallback = null
+                  if (old != null) {
+                      if (cb != null) runCatching { old.unregisterCallback(cb) }
+                      runCatching { old.stop() }
+                  }
+              }
+              private fun requestFreshProjection() {
+                  if (!projectionPending) {
+                      projectionPending = true
+                      _projectionRequest.tryEmit(Unit)
+                  }
+              }
+              private fun captureFailed(error: Exception? = null) {
+                  error?.let { android.util.Log.e("ArtemisCapture", "Capture failed", it) }
+                  projectionPending = false
+                  stopScreenSync()
+                  if (_ui.value.audioMode == AudioMode.PLAYBACK) stopMusicSync()
+                  _ui.update { it.copy(isScreenSync = false,
+                      isMusicSync = it.isMusicSync && it.audioMode != AudioMode.PLAYBACK) }
+                  clearProjection()
+                  getApplication<Application>().stopService(android.content.Intent(getApplication<Application>(), com.example.elkbledom.MediaProjectionService::class.java))
+                  if (error != null) android.widget.Toast.makeText(getApplication<Application>(),
+                      "No se pudo iniciar la captura. Intenta compartir toda la pantalla.", android.widget.Toast.LENGTH_LONG).show()
+              }''')
+          change(vm,'''    fun setScreenSync(enabled: Boolean) {
+                  if (enabled && _ui.value.isMusicSync) {''','''    fun setScreenSync(enabled: Boolean) {
+                  if (enabled == _ui.value.isScreenSync) return
+                  if (enabled && _ui.value.isMusicSync) {''')
+          change(vm,'''        _ui.update { it.copy(isScreenSync = enabled) }
+                  if (enabled) {
+                      stopPatternLoop()
+                      startScreenSync()''','''        _ui.update { it.copy(isScreenSync = enabled) }
+                  if (enabled) {
+                      stopPatternLoop()
+                      clearProjection()
+                      startScreenSync()''')
+          change(vm,'''        if (mp == null) {
+                      _projectionRequest.tryEmit(Unit)
+                      return
+                  }''','''        if (mp == null) {
+                      requestFreshProjection()
+                      return
+                  }''')
+          change(vm,'''            ScreenAnalyzer.stream(mp, getApplication()).collect { color ->''','''            try {
+                      ScreenAnalyzer.stream(mp, getApplication()).collect { color ->''')
+          change(vm,'''                }
+                      }
+                  }
+              }
+              private fun stopScreenSync()''','''                }
+                      }
+                      } catch (e: kotlinx.coroutines.CancellationException) {
+                          throw e
+                      } catch (e: Exception) {
+                          captureFailed(e)
+                      }
+                  }
+              }
+              private fun stopScreenSync()''')
+          change(vm,'''            stopScreenSync()
+                      _ui.update { it.copy(isScreenSync = false) }
+                  }
+                  _ui.update { it.copy(isMusicSync = enabled) }''','''            stopScreenSync()
+                      clearProjection()
+                      _ui.update { it.copy(isScreenSync = false) }
+                  }
+                  _ui.update { it.copy(isMusicSync = enabled) }''')
+          change(vm,'''        _ui.update { it.copy(audioMode = mode) }
+                  if (mode == AudioMode.PLAYBACK && mediaProjection == null) {
+                      _projectionRequest.tryEmit(Unit)
+                  } else if (_ui.value.isMusicSync) {
+                      restartMusicSync()
+                  }''','''        if (_ui.value.audioMode == mode) return
+                  val active = _ui.value.isMusicSync
+                  if (active) stopMusicSync()
+                  _ui.update { it.copy(audioMode = mode) }
+                  if (active) {
+                      clearProjection()
+                      startMusicSync()
+                  }''')
+          change(vm,'''        mediaProjection?.stop()
+                  mediaProjection = mp
+                  when {
+                      mp == null && cancelled -> _ui.update { it.copy(audioMode = AudioMode.MIC, isScreenSync = false) }
+                      mp != null && _ui.value.isMusicSync -> restartMusicSync()
+                      mp != null && _ui.value.isScreenSync -> startScreenSync()
+                  }''','''        projectionPending = false
+                  clearProjection()
+                  val requested = _ui.value.isScreenSync || (_ui.value.isMusicSync && _ui.value.audioMode == AudioMode.PLAYBACK)
+                  if (mp == null || !requested) {
+                      mp?.let { runCatching { it.stop() } }
+                      if (requested) captureFailed()
+                      else getApplication<Application>().stopService(android.content.Intent(getApplication<Application>(), com.example.elkbledom.MediaProjectionService::class.java))
+                      return
+                  }
+                  mediaProjection = mp
+                  val cb = object : MediaProjection.Callback() {
+                      override fun onStop() {
+                          if (mediaProjection === mp) captureFailed()
+                      }
+                  }
+                  projectionCallback = cb
+                  try {
+                      mp.registerCallback(cb, android.os.Handler(android.os.Looper.getMainLooper()))
+                      if (_ui.value.isScreenSync) startScreenSync()
+                      else if (_ui.value.isMusicSync) restartMusicSync()
+                  } catch (e: Exception) {
+                      captureFailed(e)
+                  }''')
+          change(vm,'''        mediaProjection?.stop()
+                  mediaProjection = null
+              }
+              private fun startMusicSync() {
+                  musicSyncJob?.cancel()''','''        clearProjection()
+              }
+              private fun startMusicSync() {
+                  musicSyncJob?.cancel()
+                  if (_ui.value.audioMode == AudioMode.PLAYBACK && mediaProjection == null) {
+                      requestFreshProjection()
+                      return
+                  }''')
+          # Do not allow a bad projection to terminate the activity/process.
+          change(act,'''                val mp = if (result.resultCode == RESULT_OK && result.data != null) {
+                              mediaProjectionManager?.getMediaProjection(result.resultCode, result.data!!)
+                          } else null''','''                val mp = try {
+                              if (result.resultCode == RESULT_OK && result.data != null) {
+                                  mediaProjectionManager?.getMediaProjection(result.resultCode, result.data!!)
+                              } else null
+                          } catch (e: Exception) {
+                              android.util.Log.e("ArtemisCapture", "Projection permission failed", e)
+                              null
+                          }''')
+          # Force whole display on supported Android, avoids app-only black frames on leaving selected app.
+          change(act,'''            mediaProjectionManager?.createScreenCaptureIntent()?.let {''','''            val request = if (Build.VERSION.SDK_INT >= 34) {
+                          mediaProjectionManager?.createScreenCaptureIntent(android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay())
+                      } else mediaProjectionManager?.createScreenCaptureIntent()
+                      request?.let {''')
+          # Keep observing capture state while another activity is displayed.
+          change(act,'''            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                          var wasCapturing = false''','''            run {
+                          var wasCapturing = false''')
+          # Protect the acquisition/cleanup on both successful and failed starts.
+          change(sc, 'private const val FRAME_INTERVAL_MS = 50L   // 20 FPS cap', 'private const val FRAME_INTERVAL_MS = 125L // 8 FPS, below BJ_LED_M write limit')
+          change(sc,'''        val display = mediaProjection.createVirtualDisplay(''','''        val display = try { mediaProjection.createVirtualDisplay(''')
+          change(sc,'''        )
+          
+                  awaitClose {
+                      display.release()
+                      reader.close()
+                      handlerThread.quit()
+                  }''','''        ) } catch (e: Exception) {
+                      reader.setOnImageAvailableListener(null, null)
+                      reader.close()
+                      handlerThread.quitSafely()
+                      throw e
+                  }
+          
+                  awaitClose {
+                      reader.setOnImageAvailableListener(null, null)
+                      display.release()
+                      // Serialize closing with any image callback already running.
+                      handler.post { reader.close(); handlerThread.quitSafely() }
+                  }''')
+          # Keep existing app installed; GitHub debug builds may use a different signing key.
+          gradle=Path('app/build.gradle.kts')
+          change(gradle, 'applicationId = "com.example.elkbledom.artemisstation"', 'applicationId = "com.example.elkbledom.artemisstation.ambilight"')
+          change(gradle, 'versionName = "2.0-artemis-preview"', 'versionName = "2.1-ambilight-preview"')
+          change(gradle, 'versionCode = 2', 'versionCode = 3')
+          assert all(hashlib.sha256(p.read_bytes()).hexdigest()==h for p,h in protected.items())
+          assert vm.read_text().split('    private var lastBjWrite = -1000L',1)[1].split('    override fun onCleared()',1)[0] == send_before
+          print('ArtemisStation 2.1: capture patch applied; BLE protocol unchanged.')
+          PY
       - name: Java 21
         uses: actions/setup-java@v4
         with:
@@ -467,10 +662,10 @@ jobs:
       - name: Compilar APK de prueba
         run: gradle --no-daemon assembleDebug
       - name: Preparar APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk ArtemisStation-2.0-preview.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk ArtemisStation-2.1-preview.apk
       - name: Descargar resultado
         uses: actions/upload-artifact@v4
         with:
-          name: ArtemisStation-2.0
-          path: ArtemisStation-2.0-preview.apk
+          name: ArtemisStation-2.1
+          path: ArtemisStation-2.1-preview.apk
           if-no-files-found: error
